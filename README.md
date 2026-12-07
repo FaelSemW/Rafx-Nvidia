@@ -60,7 +60,7 @@
 - **GPU Upload Heaps (`Resizable BAR`) + `ID3D12Device15` / `D3D12_OPTIONS22` (`byteviews`):** Mapeamento direto CPU -> VRAM (`way="GPU_UPLOAD"`) e views acima de 4 GiB em buffer sem remoção de dispositivo.
 
 ### 3. Launcher Unificado `Rafx` & Abas Auxiliares / Legado (`1–3`)
-O `rafx.exe` abre uma interface Win32 GDI High-DPI com ícone Neon Kuromi e painel de logs rolável (`Topo` / `Fim` / `[x] Seguir`) contendo, além da aba principal **`4. Beta (Instável)`**:
+O `rafx.exe` abre uma interface Win32 GDI High-DPI com ícone personalizado e painel de logs rolável (`Topo` / `Fim` / `[x] Seguir`) contendo, além da aba principal **`4. Beta (Instável)`**:
 - **`1. Jogar & Config` (Legado v1.x):** Seleção do executável e presets clássicos (`Modo Lite / 6 GB`, `Equilibrado`, `Qualidade`, `Ultra Perf`), travas de FPS, `Face Fix`, DLSS, Ray Tracing e prompts Xbox/PlayStation. Mantida para fallback/comparação.
 - **`2. Pré-compilar (%)` (Legado v1.x):** Tradução e pré-compilação offline de pipelines/shaders do runtime clássico com barra percentual.
 - **`3. Downloads & Pasta`:** Download oficial e validação de assinatura de **Microsoft D3D12 Agility SDK (`1.620.2`)**, **NVIDIA DLSS / Streamline SDK**, **AMD FidelityFX (FSR)** e **MFG Unlocker**, além de atalhos de cache.
@@ -156,7 +156,7 @@ Caso prefira rodar o binário **`rafxbeta.exe`** diretamente sem abrir o launche
 ## Estrutura do Repositório
 
 - **`beta/` — ⭐ [ENGINE PRINCIPAL / MAIS FUNCIONAL]** Workspace isolado do **`RafxBeta`** (base `v1.1.6`), seus tradutores/otimizações DX12 (`crates/rafxbeta-*`) e shaders de substituição (`beta/shaders/replace/`).
-- **`apps/rafx/`** — Executável unificado (`rafx.exe`): Launcher Win32 GUI (`beta.rs`, `beta_tab.rs`, `build.rs` com `rafx.ico` Neon Kuromi), integrando a aba **`4. Beta (Instável)`** e as abas clássicas.
+- **`apps/rafx/`** — Executável unificado (`rafx.exe`): Launcher Win32 GUI (`beta.rs`, `beta_tab.rs`, `build.rs` com `rafx.ico`), integrando a aba **`4. Beta (Instável)`** e as abas clássicas.
 - **`scripts/`** — Scripts auxiliares para download de SDKs (`get-nvidia-sdks.ps1`, `get-d3d12.ps1`, `get-amd-fsr.ps1`, `get-mfg-unlocker.ps1`), execução e telemetria.
 - **`docs/`** — Logo oficial (`docs/rafx-logo.png`), arquitetura, troubleshooting e política de ativos ([docs/asset-policy.md](docs/asset-policy.md)).
 - **`crates/rafx-*/`** — Crates do runtime clássico v1.x (legado/fallback: `rafx-core`, `rafx-loader`, `rafx-hle`, `rafx-gpu`, `rafx-shader`, `rafx-formats`, `rafx-game`, `rafx-xdk`).
