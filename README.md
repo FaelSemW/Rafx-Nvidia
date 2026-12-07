@@ -25,7 +25,7 @@ Este repositório corresponde à exata árvore usada nos benchmarks e sessões d
 
 ## Principais Recursos desta Edição
 
-### 1. Launcher Unificado `Rafx` (`Dark Roxo Cute`)
+### 1. Launcher Unificado `Rafx` 
 Em vez de depender de arquivos `.cmd` manuais ou janelas de terminal soltas, o `rafx.exe` abre uma interface Win32 GDI High-DPI com ícone Neon Kuromi e painel de logs rolável (`Topo` / `Fim` / `[x] Seguir`), dividida em 4 abas:
 
 1. **`1. Jogar & Config`**:
