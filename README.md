@@ -2,7 +2,7 @@
   <img src="docs/rafx-logo.png" alt="Rafx-Nvidia" width="250">
 </p>
 
-<h1 align="center">Rafx-Nvidia — Dark Roxo Kuromi Edition</h1>
+<h1 align="center">Rafx-Nvidia</h1>
 
 <p align="center">
   <strong>Camada de compatibilidade nativa Xbox Series X|S para Windows (Build NVIDIA / RTX 5060 Ti Tuned)</strong><br>
