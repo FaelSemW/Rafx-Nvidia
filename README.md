@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/rafx-logo.png" alt="Rafx-Nvidia — Dark Roxo Kuromi Edition" width="250">
+  <img src="docs/rafx-logo.png" alt="Rafx-Nvidia" width="250">
 </p>
 
 <h1 align="center">Rafx-Nvidia — Dark Roxo Kuromi Edition</h1>
