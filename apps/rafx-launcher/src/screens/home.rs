@@ -333,7 +333,8 @@ fn nvidia_body(app: &mut RafxApp, ui: &mut egui::Ui) {
     );
     let current = match app.heap_actual {
         Some(mb) => format!("{mb} MB"),
-        None => "verificando...".to_owned(),
+        None if app.heap_rx.is_some() => "verificando...".to_owned(),
+        None => "indisponível".to_owned(),
     };
     theme::info_row(ui, "Heap atual do driver", &current);
     ui.add_space(6.0);

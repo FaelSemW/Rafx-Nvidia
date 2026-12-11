@@ -843,15 +843,112 @@ fn resolve_bindings_path(
     (PathBuf::from("bindings.ini"), false)
 }
 
+fn convert_legacy_controls(text: &str) -> Option<String> {
+    let mut entries = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for line in text.lines() {
+        let line = line.split([';', '#']).next().unwrap_or_default();
+        let Some((name, value)) = line.split_once('=') else { continue };
+        let target = match name.trim().to_ascii_lowercase().as_str() {
+            "move_up" => "MoveUp", "move_down" => "MoveDown",
+            "move_left" => "MoveLeft", "move_right" => "MoveRight",
+            "sprint" | "confirm" | "a" => "A",
+            "reload" | "cancel" | "b" => "B",
+            "jump" | "melee" | "x" => "X",
+            "enter_vehicle" | "y" => "Y",
+            "weapon_wheel" | "lb" => "LB", "cover" | "rb" => "RB",
+            "crouch" | "ls" => "LS", "look_behind" | "rs" => "RS",
+            "focus" => "Focus", "view" => "View",
+            "menu" | "pause" | "map" => "Menu",
+            "interact" | "dpad_right" => "DpadRight",
+            "dpad_up" => "DpadUp", "dpad_down" => "DpadDown", "dpad_left" => "DpadLeft",
+            "aim_key" | "lt" => "LT", "shoot_key" | "rt" => "RT",
+            "right_stick_mouse" => "RightStickMouse", "handbrake" => "Handbrake",
+            "invert_y" => "InvertY", "keyboard_driving" => "KeyboardDriving",
+            _ => continue,
+        };
+        let value = value.trim();
+        if matches!(target, "InvertY" | "KeyboardDriving") {
+            if flag(value).is_some() { entries.insert(target, vec![value]); }
+            continue;
+        }
+        let keys = entries.entry(target).or_default();
+        let mut parsed = value.split(',').map(str::trim).filter(|name| key(name).is_some());
+        let first = parsed.next();
+        if first.is_none() && !is_unbound(value) && keys.is_empty() {
+            entries.remove(target);
+            continue;
+        }
+        for name in first.into_iter().chain(parsed) {
+            if !keys.iter().any(|old| old.eq_ignore_ascii_case(name)) {
+                keys.push(name);
+            }
+        }
+        // Legacy keyboard trigger aliases were additional to the default mouse buttons.
+        let mouse_default = match (name.trim().to_ascii_lowercase().as_str(), target) {
+            ("aim_key", "LT") => Some("Mouse2"),
+            ("shoot_key", "RT") => Some("Mouse1"),
+            _ => None,
+        };
+        if let Some(mouse) = mouse_default
+            && !keys.iter().any(|old| old.eq_ignore_ascii_case(mouse))
+        {
+            keys.push(mouse);
+        }
+    }
+    if entries.is_empty() { return None; }
+    let mut result = String::from("# Atalhos migrados do controls.ini do RAFx\n");
+    for (name, keys) in entries {
+        use std::fmt::Write as _;
+        let value = if keys.is_empty() { "none".to_owned() } else { keys.join(", ") };
+        let _ = writeln!(result, "{name} = {value}");
+    }
+    parse(&result).ok()?;
+    Some(result)
+}
+
+fn migrated_controls(exe_dir: Option<&Path>, local: Option<&Path>) -> Option<(PathBuf, String)> {
+    let root = local?.join("RafxVictory");
+    let destination = exe_dir?.join("bindings-migrated.ini");
+    if let Ok(text) = std::fs::read_to_string(&destination) {
+        return Some((destination, text));
+    }
+    let explicit = std::env::var_os("RAFX_CONTROLS_INI").map(PathBuf::from);
+    let game = std::env::var_os("RAFX_GAME_DIR").map(PathBuf::from).map(|p| p.join("controls.ini"));
+    let legacy = explicit.into_iter().chain([
+        root.join("controls.ini"), root.join("bin").join("controls.ini"),
+    ]).chain(game).find(|p| p.is_file())?;
+    let text = convert_legacy_controls(&std::fs::read_to_string(&legacy).ok()?)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&destination).ok()?;
+    use std::io::Write as _;
+    if let Err(error) = file.write_all(text.as_bytes()) {
+        tracing::warn!(%error, "atalhos antigos: não foi possível salvar a migração");
+        return None;
+    }
+    tracing::info!(source = %legacy.display(), file = %destination.display(), "atalhos antigos migrados para o RAFx NVIDIA");
+    Some((destination, text))
+}
+
+#[cfg(test)]
+#[test]
+fn converts_legacy_controls_into_valid_bindings() {
+    let migrated = convert_legacy_controls(
+        "sprint = SPACE\nconfirm = ENTER\nmove_up = W, UP\ndpad_right = none\nunknown = Ctrl\n",
+    )
+    .expect("legacy controls are recognized");
+    assert!(migrated.contains("A = SPACE, ENTER"));
+    assert!(migrated.contains("MoveUp = W, UP"));
+    assert!(migrated.contains("DpadRight = none"));
+    assert!(!migrated.contains("unknown"));
+}
+
 fn store() -> Option<&'static Mutex<LiveStore>> {
     static STORE: OnceLock<Option<Mutex<LiveStore>>> = OnceLock::new();
     STORE
         .get_or_init(|| {
-            if std::env::var("RAFX_MNK")
+            let requested = std::env::var("RAFX_MNK")
                 .ok()
-                .and_then(|v| flag(&v))
-                == Some(false)
-            {
+                .and_then(|v| flag(&v));
+            if requested == Some(false) {
                 tracing::info!("mouse and keyboard: off (RAFX_MNK=0)");
                 return None;
             }
@@ -860,12 +957,23 @@ fn store() -> Option<&'static Mutex<LiveStore>> {
             let fallback_base = std::env::var_os("RAFX_DATA_DIR")
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
+            let allow_migration = env_path.is_none();
             let (mut path, exists) = resolve_bindings_path(
                 env_path,
                 exe_dir.as_deref(),
                 fallback_base.as_deref(),
             );
-            let raw_text = if exists {
+            let migration = if allow_migration
+                && (!exists || std::fs::read_to_string(&path).is_ok_and(|s| s.lines().eq(DEFAULT_BINDINGS_INI.lines())))
+            {
+                migrated_controls(exe_dir.as_deref(), fallback_base.as_deref())
+            } else {
+                None
+            };
+            let raw_text = if let Some((migrated, text)) = migration {
+                path = migrated;
+                text
+            } else if exists {
                 match std::fs::read_to_string(&path) {
                     Ok(s) => s,
                     Err(e) => {
@@ -894,7 +1002,7 @@ fn store() -> Option<&'static Mutex<LiveStore>> {
                 DEFAULT_BINDINGS_INI.to_owned()
             };
             match parse(&raw_text) {
-                Ok(b) if !b.enabled => {
+                Ok(b) if !b.enabled && requested != Some(true) => {
                     tracing::info!(file = %path.display(), "mouse and keyboard: off (Enabled = 0 in bindings.ini)");
                     None
                 }

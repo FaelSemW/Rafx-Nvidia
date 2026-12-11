@@ -254,7 +254,7 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
 
 /// Has the bit in the setting of this program's profile (the module's
 /// comment), through `api`.
-fn write(api: &Api) -> Result<Done, Refused> {
+fn access(api: &Api, requested: Option<u32>, read_only: bool) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
@@ -277,6 +277,9 @@ fn write(api: &Api) -> Result<Done, Refused> {
     let found =
         unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
     let added = found == EXECUTABLE_NOT_FOUND;
+    if added && read_only {
+        return Ok(Done { added: false, before: 0, now: 0 });
+    }
     if added {
         let mut ours = text(PROFILE).expect("a short name");
         // SAFETY: the session, a terminated string and an out pointer.
@@ -312,7 +315,11 @@ fn write(api: &Api) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => 0,
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = if read_only {
+        before
+    } else {
+        requested.unwrap_or(if matches!(before, 0x4000_0000 | 0x8000_0000) { before } else { before | BIT })
+    };
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -351,7 +358,7 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api) {
+    match access(&api, None, false) {
         Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
@@ -426,5 +433,37 @@ pub fn command() -> i32 {
                 1
             }
         }
+    }
+}
+
+
+/// Read or set the driver's shader heap for this executable.
+pub fn heap_command(mb: Option<u32>) -> i32 {
+    fn run(mb: Option<u32>) -> Result<u32, String> {
+        if mb.is_some_and(|mb| !matches!(mb, 1024 | 2048)) {
+            return Err("use 1024 ou 2048 MB".to_owned());
+        }
+        if crate::host::on_wine() {
+            return Err("perfil do driver NVIDIA indisponível no Wine".to_owned());
+        }
+        let api = load()?;
+        if let Some(mb) = mb {
+            access(&api, Some(mb << 20), false).map_err(|e| e.why)?;
+        }
+        let actual = access(&api, None, true).map_err(|e| e.why)?.now;
+        if mb.is_some_and(|mb| actual != mb << 20) {
+            return Err(format!("o driver retornou outro valor ({actual:#010x})"));
+        }
+        Ok(actual)
+    }
+
+    match run(mb) {
+        Ok(0) => { println!("shader heap not set (the driver's 512 MiB)"); 0 }
+        Ok(bytes) if bytes & ((1 << 20) - 1) == 0 => {
+            println!("shader heap {} MiB ({bytes:#010x})", bytes >> 20);
+            0
+        }
+        Ok(bytes) => { eprintln!("valor de heap não reconhecido ({bytes:#010x})"); 1 }
+        Err(error) => { eprintln!("NVIDIA: {error}"); 1 }
     }
 }

@@ -82,7 +82,7 @@ pub struct RafxApp {
     profile_asked: Option<u32>,
     /// The shader heap the NVIDIA driver gives the runtime now, in MiB, once read.
     pub heap_actual: Option<u32>,
-    heap_rx: Option<Receiver<Option<u32>>>,
+    pub(crate) heap_rx: Option<Receiver<Option<u32>>>,
     /// The launcher asks for the recommended heap once a session, never in a loop.
     heap_auto_tried: bool,
 }
@@ -212,7 +212,7 @@ impl RafxApp {
         let amd = false;
         match Runner::play(&game, &self.settings, amd) {
             Ok(runner) => {
-                self.push_log("[rafx] abrindo o jogo...".to_owned());
+                self.push_log(format!("[rafx] abrindo com o perfil {}. Reabra o jogo após trocar o perfil.", self.settings.input.label()));
                 self.runner = Some(runner);
                 self.refresh_discord();
             }
@@ -276,15 +276,11 @@ impl RafxApp {
             self.notify("Já tem um pedido de perfil NVIDIA em andamento.", true);
             return;
         }
-        let extra = self
-            .game_path()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .map(str::to_owned);
         let (tx, rx) = std::sync::mpsc::channel();
         self.profile_rx = Some(rx);
+        self.heap_rx = None;
         self.profile_asked = Some(heap_mb);
-        crate::runner::nv_profile(heap_mb, extra, tx);
+        crate::runner::nv_profile(heap_mb, tx);
         self.notify(format!("Pedindo permissão de administrador para {heap_mb} MB..."), false);
     }
 

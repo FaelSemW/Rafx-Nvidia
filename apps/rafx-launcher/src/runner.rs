@@ -134,6 +134,8 @@ impl Runner {
             .env("RAFX_GAME_DIR", game_dir(game))
             .env("RAFX_MNK", settings.input.controls())
             .env("RAFX_PROMPTS", settings.input.prompts())
+            .env("RAFX_DUALSENSE", if settings.input == crate::settings::InputKind::PlayStation { "1" } else { "0" })
+            .env("RAFX_DS_SDL", "0")
             // The crash log asked for it: on a device removal it names the
             // command each list stopped at and the faulting GPU address.
             .env("RAFX_D3D12_DRED", "1")
@@ -296,8 +298,22 @@ pub fn nv_heap_status() -> Option<u32> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = command.output().ok()?;
-    parse_heap_status(&String::from_utf8_lossy(&out.stdout))
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let out = child.wait_with_output().ok()?;
+                return parse_heap_status(&String::from_utf8_lossy(&out.stdout));
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,27 +351,23 @@ pub enum ProfileEvent {
 
 /// Asks for the NVIDIA shader heap in an elevated runtime. The request is
 /// waited on in a thread of its own: the UAC prompt must not hold the UI.
-pub fn nv_profile(heap_mb: u32, extra_exe: Option<String>, tx: std::sync::mpsc::Sender<ProfileEvent>) {
+pub fn nv_profile(heap_mb: u32, tx: std::sync::mpsc::Sender<ProfileEvent>) {
     std::thread::spawn(move || {
-        let _ = tx.send(elevate_nv_profile(heap_mb, extra_exe));
+        let _ = tx.send(elevate_nv_profile(heap_mb));
     });
 }
 
 #[cfg(windows)]
-fn elevate_nv_profile(heap_mb: u32, extra_exe: Option<String>) -> ProfileEvent {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+fn elevate_nv_profile(heap_mb: u32) -> ProfileEvent {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::core::PCWSTR;
 
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let verb = wide("runas");
     let file = wide(&rafx_exe().to_string_lossy());
-    let params = match extra_exe {
-        Some(exe) => format!("nv-profile --mb {heap_mb} --exe \"{exe}\""),
-        None => format!("nv-profile --mb {heap_mb}"),
-    };
-    let params = wide(&params);
+    let params = wide(&format!("nv-profile --mb {heap_mb}"));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
@@ -380,16 +392,22 @@ fn elevate_nv_profile(heap_mb: u32, extra_exe: Option<String>) -> ProfileEvent {
     }
     // SAFETY: a process handle this call owns until it is closed here.
     unsafe {
-        WaitForSingleObject(info.hProcess, INFINITE);
+        let wait = WaitForSingleObject(info.hProcess, 60_000);
         let mut code = 0u32;
-        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let completed = wait == WAIT_OBJECT_0 && GetExitCodeProcess(info.hProcess, &mut code).is_ok();
         let _ = CloseHandle(info.hProcess);
-        ProfileEvent::Done(code)
+        if completed {
+            ProfileEvent::Done(code)
+        } else if wait == WAIT_TIMEOUT {
+            ProfileEvent::Failed("O driver demorou para responder. Reabra o launcher para consultar o valor.".to_owned())
+        } else {
+            ProfileEvent::Failed("Não foi possível confirmar a alteração no driver NVIDIA.".to_owned())
+        }
     }
 }
 
 #[cfg(not(windows))]
-fn elevate_nv_profile(_heap_mb: u32, _extra_exe: Option<String>) -> ProfileEvent {
+fn elevate_nv_profile(_heap_mb: u32) -> ProfileEvent {
     ProfileEvent::Failed("O perfil NVIDIA só existe no Windows.".to_owned())
 }
 

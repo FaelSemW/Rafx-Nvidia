@@ -165,6 +165,8 @@ enum Command {
     /// (`rafx-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Query or set the NVIDIA shader heap.
+    NvProfile { #[arg(long)] mb: Option<u32> },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -245,6 +247,7 @@ fn main() -> Result<()> {
             unsafe { std::env::set_var("RAFX_PRELOAD", "1") };
             run::run(&exe, Unimplemented::Trap, false, true, console, None, None, &[])
         }
+        Command::NvProfile { mb } => std::process::exit(rafx_hle::nvprofile::heap_command(mb)),
         Command::Nvprofile => std::process::exit(rafx_hle::nvprofile::command()),
     }
 }
