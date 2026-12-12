@@ -1193,9 +1193,12 @@ fn progress() {
     let spawned = std::thread::Builder::new().name("rafx-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
+        let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
         let mut reported = None;
+        let started = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1229,6 +1232,8 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
+                    batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
+                    batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1237,9 +1242,14 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if !hide_banner && (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
+            if !hide_banner && (hold || of >= SHOWN_FROM) {
                 shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
+                let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
+                let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
+                let loading_cache = loaded > 0 && loaded >= compiled;
+                // Every 250 ms, so that Kuromi's animation runs between two counts.
+                let frame = started.elapsed().as_millis() as usize / 250;
+                crate::overlay::show_compile_progress(made, of, loading_cache, frame);
             }
         }
     });
@@ -1247,30 +1257,6 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
         AVAILABLE.notify_all();
-    }
-}
-
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
-                ],
-            },
-            Row {
-                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-                spans: Vec::new(),
-            },
-        ],
     }
 }
 

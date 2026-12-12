@@ -58,6 +58,11 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// The panel's size now.
+pub(crate) fn size() -> Size {
+    Size::of(toggles())
+}
+
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();
@@ -79,6 +84,7 @@ pub fn toggle() {
             }
         }
     }
+    super::painted::sized(Size::of(next));
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -278,6 +284,21 @@ fn cpu_percent() -> Option<(f32, f32, f32)> {
 
 pub(crate) use sampler::frame;
 pub(super) use sampler::{drawn, off_present};
+
+/// Frame generation now: frames shown for each of the title's (0: off),
+/// whether it is AMD's (one added to each), and whether presents count only
+/// the title's (the frames are then that many times the presents).
+pub(super) fn generation() -> (u32, bool, bool) {
+    if let Some((_, shown_each)) = crate::xefg::status() {
+        return (shown_each.max(1), false, true);
+    }
+    let each = crate::dlssfg::generated_each();
+    if each > 0 {
+        (each + 1, matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Fsr)), false)
+    } else {
+        (0, false, false)
+    }
+}
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
 /// `select_nth_unstable_by` for the mean duration of the slowest fraction.
@@ -516,6 +537,11 @@ mod sampler {
     /// path).
     pub(crate) fn frame() {
         if Size::of(toggles()) == Size::Off {
+            return;
+        }
+        if Size::of(toggles()) == Size::Simple {
+            // (The simple panel is painted: its record is `painted`'s.)
+            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
             return;
         }
         let mut held = lock();
