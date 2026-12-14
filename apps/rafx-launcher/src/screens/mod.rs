@@ -4,7 +4,7 @@ pub mod home;
 pub mod settings;
 pub mod shaders;
 
-use eframe::egui::{self, Align, Layout, RichText, Sense, vec2};
+use eframe::egui::{self, Align, Layout, RichText, vec2};
 
 use crate::app::RafxApp;
 use crate::theme;
@@ -15,16 +15,20 @@ pub fn bottom_bar(app: &mut RafxApp, ui: &mut egui::Ui) {
     ui.horizontal_centered(|ui| {
         if let Some(runner) = &app.runner {
             ui.label(RichText::new(runner.kind.label()).size(12.5).color(theme::LAVENDER));
-            let (rect, _) = ui.allocate_exact_size(vec2(150.0, 6.0), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(rect, 3.0, theme::alpha(theme::BORDER, 160));
-            let fill = egui::Rect::from_min_size(rect.min, vec2(rect.width() * runner.progress.fraction(), rect.height()));
-            painter.rect_filled(fill, 3.0, theme::PINK);
-            ui.label(
-                RichText::new(format!("{:.0}%", runner.progress.fraction() * 100.0))
-                    .size(12.0)
-                    .color(theme::MUTED),
-            );
+            let progress = runner.progress;
+            if runner.kind == crate::runner::RunKind::Precompile
+                && (progress.done || progress.made > 0 || progress.pending > 0)
+            {
+                let fraction = progress.fraction();
+                ui.allocate_ui(vec2(150.0, 6.0), |ui| {
+                    theme::progress_bar(ui, fraction, 6.0);
+                });
+                ui.label(
+                    RichText::new(format!("{:.0}%", fraction * 100.0))
+                        .size(12.0)
+                        .color(theme::MUTED),
+                );
+            }
         } else {
             ui.label(RichText::new("Pronto.").size(12.5).color(theme::MUTED));
         }

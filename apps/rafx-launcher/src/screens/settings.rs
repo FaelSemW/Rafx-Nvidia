@@ -6,6 +6,10 @@ use crate::app::{RafxApp, human_size};
 use crate::theme;
 
 pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical().show(ui, |ui| show_content(app, ui));
+}
+
+fn show_content(app: &mut RafxApp, ui: &mut egui::Ui) {
     crate::screens::screen_title(ui, "Ajustes");
 
     ui.columns(2, |cols| {
@@ -13,7 +17,10 @@ pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
             ui.set_min_height(150.0);
             theme::card_title(ui, "Onde tudo fica");
             let base = crate::settings::base_dir();
-            theme::info_row(ui, "Pasta do Rafx", &base.display().to_string());
+            let path = base.display().to_string();
+            ui.label("Pasta do Rafx");
+            ui.add(egui::Label::new(RichText::new(&path).size(12.0)).truncate())
+                .on_hover_text(path);
             theme::info_row(
                 ui,
                 "Cache de shaders",
@@ -21,8 +28,8 @@ pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
             );
             theme::info_row(ui, "Configurações do launcher", "launcher.json");
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if theme::pill(ui, "Abrir RafxVictory", false).clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if theme::pill(ui, "Abrir pasta do Rafx", false).clicked() {
                     let _ = std::fs::create_dir_all(&base);
                     app.open_folder(&base);
                 }
