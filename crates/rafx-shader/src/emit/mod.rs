@@ -105,7 +105,6 @@ pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
-mod counted;
 mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
@@ -118,6 +117,7 @@ mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
+#[expect(dead_code, reason = "shader.rs retains the legacy loop report writer and encoder for diagnostics compatibility")]
 mod shader;
 mod threading;
 pub mod validator;
@@ -146,46 +146,17 @@ pub use interphigh::{
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
 
-/// The loop limit without an override: 2^20.
-pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+/// Releases preserve the console shader's original loop bounds.
+pub const DEFAULT_LOOP_LIMIT: u32 = 0;
 
-/// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
-///
-/// With the `diagnostics` feature, `RAFX_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
-/// every lane of a full-screen pass still runs for seconds (2^20 times a
-/// 4K screen is about 10^13 iterations); a much lower limit shows whether
-/// such loops are what makes a frame slow. The value is part of the
-/// translation, so the shader cache must key on it (`rafx-gpu`'s does).
-pub fn loop_limit() -> u32 {
-    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("RAFX_SHADER_LOOP_LIMIT").ok().as_deref())
-        } else {
-            lower::LOOP_LIMIT
-        }
-    })
+/// Retain the cache-key API for uncapped translations.
+pub const fn loop_limit() -> u32 {
+    DEFAULT_LOOP_LIMIT
 }
 
-/// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
-/// with the `diagnostics` feature and `RAFX_LOOP_REPORT` set (not `0`),
-/// the back edge that stops it stores the program's hash and the loop
-/// header's console offset into the host's report buffer
-/// ([`loop_report_slot`], `shader::Shader::report_loop`), and the host says
-/// each loop once (`rafx-gpu`'s `loopreport`). So one run names every
-/// program whose loop ends at the limit and not by its own test: a
-/// translation that does not end (a value two host waves do not share), or
-/// a count read from data the host has not got. The store changes the
-/// translation, so the switch is part of the shader cache's key
-/// ([`crate::SWITCHES`]); a pixel program with it writes a view, which the
-/// card may run without early depth tests.
-pub fn loop_report() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("RAFX_LOOP_REPORT").is_some_and(|v| v != "0")
-    })
+/// Uncapped loops have no limit events to record.
+pub const fn loop_report() -> bool {
+    false
 }
 
 /// Use the host's float multiply for the legacy multiply family.
@@ -261,21 +232,6 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
-}
-
-/// `RAFX_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0.
-fn parse_loop_limit(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    match parsed {
-        Some(n) if n > 0 => n,
-        _ => lower::LOOP_LIMIT,
-    }
 }
 
 /// The digest D3D12 checks in a DXBC container's header (bytes 4..20): the
@@ -478,8 +434,6 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// Whether [`translate`] of `container` can differ between builds with and without the
 /// `diagnostics` feature: in a diagnostics build, for a program with a site with a candidate body
 /// in [`sites`]' table, which such a build counts ([`sites::counted`], for no other program).
-/// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
-/// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }

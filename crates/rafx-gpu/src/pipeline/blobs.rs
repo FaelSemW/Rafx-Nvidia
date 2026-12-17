@@ -1097,6 +1097,15 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// Wakes a writer immediately to persist newly noted pipeline/quad/drawn lists.
+pub(crate) fn save_lists_soon() {
+    if !super::created::waiting() {
+        return;
+    }
+    CREATED_WANTED.store(true, Release);
+    send(Job::Created);
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {

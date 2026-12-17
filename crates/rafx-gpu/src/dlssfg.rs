@@ -1802,10 +1802,7 @@ fn streamline_frame(
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
-    const POST_REARM_GRACE: u32 = 5;
     let active_count = if focus_regained {
-        REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
         let res = crate::streamline::dlssg_rearm(count);
         tracing::info!(
             generated_each = res.unwrap_or(count),
@@ -1824,7 +1821,6 @@ fn streamline_frame(
     }
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
@@ -1832,20 +1828,10 @@ fn streamline_frame(
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
     let state = crate::streamline::dlssg_state();
     let (status, presented) = if let Some((status, presented, most)) = state {
-        // The panel's shown rate (F9) counts only the frames Streamline actually
-        // generated. Allow a brief post-rearm grace window (5 presents) so
-        // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
-        // frames when DLSS-G has genuinely stopped (#157).
-        let grace = REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).unwrap_or(0);
-        let extra = if presented >= 2 {
-            REARM_GRACE.store(0, Relaxed);
-            presented - 1
-        } else if status == 0 && focused && grace > 0 {
-            active_count
-        } else {
-            0
-        };
-        crate::overlay::perf::presented_more(u64::from(extra));
+        // Both the HUD and the log count only frames acknowledged by Streamline.
+        let extra = u64::from(presented.saturating_sub(1));
+        GENERATED[Generator::Dlss.index()].fetch_add(extra, Relaxed);
+        crate::overlay::perf::presented_more(extra);
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
         raise_most(&DLSS_MOST, most);
@@ -1914,7 +1900,6 @@ fn streamline_frame(
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
             *held(&LAST_RETRY) = Some(Instant::now());
-            REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
             *earlier = None;
             match crate::streamline::dlssg_rearm(active_count) {
                 Some(rearmed) => tracing::info!(

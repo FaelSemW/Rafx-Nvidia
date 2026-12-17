@@ -22,6 +22,7 @@ fn bundle() {
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
     {
+        println!("cargo:rerun-if-changed={}", dir.display());
         walk(&dir, &dir, &mut files);
     }
     files.sort();

@@ -997,6 +997,217 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+// Match the reduction, sentinel check, equality predicate, cursor
+// increment and loop back edge. Never change unrelated pixel minima.
+fn fire_waterfall(words: impl Iterator<Item = (usize, u32)>) -> bool {
+    const SITES: [(usize, u32); 6] = [
+        (0xbd0, 0x260a0ae9), (0xc08, 0xd7600002), (0xc14, 0xbf06c102),
+        (0xc24, 0x7da45e02), (0xc34, 0x4a5c5c81), (0xd0c, 0xbf85ffa6),
+    ];
+    let mut found = 0u8;
+    for word in words {
+        if let Some(i) = SITES.iter().position(|&site| site == word) {
+            found |= 1 << i;
+        }
+    }
+    found == 0x3f
+}
+
+#[test]
+fn fire_waterfall_requires_the_cursor_and_back_edge() {
+    let mut sites = [(0xbd0, 0x260a0ae9), (0xc08, 0xd7600002), (0xc14, 0xbf06c102),
+        (0xc24, 0x7da45e02), (0xc34, 0x4a5c5c81), (0xd0c, 0xbf85ffa6)];
+    assert!(fire_waterfall(sites.into_iter()));
+    assert!(!fire_waterfall(sites.into_iter().take(5)));
+    sites[4].1 ^= 1;
+    assert!(!fire_waterfall(sites.into_iter()));
+}
+
+fn has_waterfall_election(
+    p: &Program,
+    exits: &[LaneExit],
+    readers: &Readers,
+    block_idx: usize,
+    out: Value,
+) -> bool {
+    let n = p.blocks.len();
+    if block_idx >= n || exits.len() != n {
+        return false;
+    }
+    let next = |u: usize| -> [Option<usize>; 2] {
+        match exits[u] {
+            LaneExit::Jump(t) => [Some(t), None],
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => [Some(taken), (not_taken != taken).then_some(not_taken)],
+            LaneExit::End | LaneExit::Indirect => [None, None],
+        }
+    };
+    let mut fwd = vec![false; n];
+    let mut stack: Vec<usize> = next(block_idx).into_iter().flatten().collect();
+    while let Some(u) = stack.pop() {
+        if u < n && !fwd[u] {
+            fwd[u] = true;
+            stack.extend(next(u).into_iter().flatten());
+        }
+    }
+    if !fwd[block_idx] {
+        return false;
+    }
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for u in 0..n {
+        if fwd[u] {
+            for s in next(u).into_iter().flatten() {
+                if s < n && fwd[s] {
+                    rev[s].push(u);
+                }
+            }
+        }
+    }
+    let mut can_reach_b = vec![false; n];
+    can_reach_b[block_idx] = true;
+    stack.push(block_idx);
+    while let Some(u) = stack.pop() {
+        for &pred in &rev[u] {
+            if !can_reach_b[pred] {
+                can_reach_b[pred] = true;
+                stack.push(pred);
+            }
+        }
+    }
+    let mut derived = HashSet::from([out]);
+    let mut work = vec![out];
+    while let Some(v) = work.pop() {
+        if let Some(phis) = readers.phis.get(&v) {
+            for &phi in phis {
+                if derived.insert(phi) {
+                    work.push(phi);
+                }
+            }
+        }
+        if let Some(sites) = readers.insts.get(&v) {
+            for &(u, idx) in sites {
+                let inst = &p.blocks[u].insts[idx];
+                if matches!(
+                    inst.name(),
+                    "s_mov_b32"
+                        | "s_mov_b64"
+                        | "v_mov_b32"
+                        | "v_readfirstlane_b32"
+                        | "v_readlane_b32"
+                        | "v_cndmask_b32"
+                ) {
+                    for &(_, w) in &inst.writes {
+                        if derived.insert(w) {
+                            work.push(w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (0..n).filter(|&u| fwd[u] && can_reach_b[u]).any(|u| {
+        p.blocks[u].insts.iter().any(|inst| {
+            matches!(
+                inst.name(),
+                "v_cmpx_eq_u32" | "v_cmpx_eq_i32" | "v_cmpx_eq_u16" | "v_cmpx_eq_i16"
+            ) && inst.reads.iter().any(|&(_, r)| derived.contains(&r))
+        })
+    })
+}
+
+#[test]
+fn pixel_min_max_waterfall_gives_helpers_their_own_key_at_any_offset() {
+    let build_program = |eq_word: u32| {
+        let words: [u32; 30] = [
+            0xBF80_0000, // 00: s_nop 0 (prologue so loop header at 0x04 != entry 0)
+            0xBE80_25C1, // 04: s_or_saveexec_b64 s[0:1], -1
+            0x8782_002C, // 08: s_and_b64 s[2:3], s[44:45], s[0:1]
+            0xD501_0005, // 0c: v_cndmask_b32 v5, -1, v47, s[2:3]
+            0x000A_5EC1, // 10
+            0x260A_0AE9, // 14: v_min_u32 v5, v5, v5 dpp8:[1,0,3,2,5,4,7,6]
+            0xDE54_C105, // 18
+            0x260A_0AE9, // 1c: v_min_u32 v5, v5, v5 dpp8:[2,2,0,0,6,6,4,4]
+            0x9360_1205, // 20
+            0x260A_0AE9, // 24: v_min_u32 v5, v5, v5 dpp8:[4,4,4,4,0,0,0,0]
+            0x0009_2405, // 28
+            0x260A_0AFA, // 2c: v_min_u32 v5, v5, v5 row_mirror bound_ctrl:1
+            0xFF09_4005, // 30
+            0xD778_0006, // 34: v_permlanex16_b32 v6, v5, 0, 0
+            0x0201_0105, // 38
+            0x260A_0B06, // 3c: v_min_u32 v5, v6, v5
+            0xD760_0002, // 40: v_readlane_b32 s2, v5, 32
+            0x0001_4105, // 44
+            0x260A_0A02, // 48: v_min_u32 v5, s2, v5
+            0xD760_0002, // 4c: v_readlane_b32 s2, v5, 0
+            0x0001_0105, // 50
+            0xBEFE_0400, // 54: s_mov_b64 exec, s[0:1]
+            0xBF06_C102, // 58: s_cmp_eq_u32 s2, -1
+            0xBF85_0005, // 5c: s_cbranch_scc1 +5 (to 0x74)
+            eq_word,     // 60: v_cmpx_eq_u32 exec, ..., v47
+            0x4A5C_5C81, // 64: v_add_nc_u32 v46, 1, v46
+            0xBF08_8002, // 68: s_cmp_gt_u32 s2, 0
+            0xBF85_FFE5, // 6c: s_cbranch_scc1 -27 (to 0x04)
+            0xBEFE_0400, // 70: s_mov_b64 exec, s[0:1]
+            0xBF81_0000, // 74: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, true, 64).expect("synthetic waterfall loop decodes")
+    };
+    let block_exits = vec![
+        LaneExit::Jump(1),
+        LaneExit::Branch {
+            when: crate::structure::Bool::TRUE,
+            taken: 4,
+            not_taken: 2,
+        },
+        LaneExit::Branch {
+            when: crate::structure::Bool::TRUE,
+            taken: 1,
+            not_taken: 3,
+        },
+        LaneExit::Jump(4),
+        LaneExit::End,
+    ];
+    let p_match = build_program(0x7DA4_5E02); // v_cmpx_eq_u32 exec, s2, v47
+    let readers_match = Readers::from_program(&p_match);
+    let sections = super::wave::sections(&p_match, 1);
+    let sec_out = sections
+        .values()
+        .find_map(|s| {
+            s.shapes
+                .iter()
+                .find_map(|(&v, sh)| matches!(sh, super::wave::Shape::Active(..)).then_some(v))
+        })
+        .expect("active min reduction in loop header");
+    assert!(has_waterfall_election(
+        &p_match,
+        &block_exits,
+        &readers_match,
+        1,
+        sec_out
+    ));
+
+    let p_other = build_program(0x7DA4_5E80); // v_cmpx_eq_u32 exec, 0, v47 (unrelated compare)
+    let readers_other = Readers::from_program(&p_other);
+    let sections_other = super::wave::sections(&p_other, 1);
+    let sec_out_other = sections_other
+        .values()
+        .find_map(|s| {
+            s.shapes
+                .iter()
+                .find_map(|(&v, sh)| matches!(sh, super::wave::Shape::Active(..)).then_some(v))
+        })
+        .expect("active min reduction in loop header");
+    assert!(!has_waterfall_election(
+        &p_other,
+        &block_exits,
+        &readers_other,
+        1,
+        sec_out_other
+    ));
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -1185,11 +1396,6 @@ struct Lower<'a> {
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
-    /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
-    /// IR block, and its incoming (value, DXIL block) pairs.
-    counters: HashMap<usize, (V, Vec<(V, usize)>)>,
-    /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
-    abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -1351,14 +1557,6 @@ struct Span {
     written: Vec<(Value, V)>,
 }
 
-/// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
-/// its data says; data the host has not mirrored yet (a null view reads
-/// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
-// shortcut: a genuine loop of more iterations than this is cut short too.
-pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -3735,8 +3933,6 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
-            counters: HashMap::new(),
-            abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
@@ -3999,7 +4195,7 @@ impl<'a> Lower<'a> {
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 let own = self.own_bits.totals.contains(&w);
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
+                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own, w)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -4018,7 +4214,7 @@ impl<'a> Lower<'a> {
     /// `own`: a wave OR that only steers a loop over each lane's own bits
     /// ([`super::own_bits`]); where two host waves cannot exchange their halves' ORs it is
     /// this host wave's.
-    fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
+    fn shape(&mut self, shape: super::wave::Shape, own: bool, out: Value) -> Result<V, Why> {
         use super::wave::{Op, Shape};
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
@@ -4189,6 +4385,30 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
+        // Pixel waterfall loops (such as PS_MapFires 4af5fbd951bb410a) advance
+        // a per-pixel cursor only on equality with the wave min/max. DXIL
+        // excludes helper pixels from wave ops, so helper-only iterations
+        // cannot wait for a live winner: let helpers consume their own masked
+        // key while ordinary lanes keep the wave result, including the sentinel.
+        if self.s.pixel
+            && prefix.is_none()
+            && matches!(op, Op::MinU | Op::MaxU | Op::MinI | Op::MaxI)
+            && ((op == Op::MinU
+                && ident == u32::MAX
+                && fire_waterfall(
+                    self.x.p.blocks.iter().flat_map(|b| &b.insts)
+                        .filter_map(|i| Some((i.machine.offset, *i.machine.words.first()?))),
+                ))
+                || has_waterfall_election(
+                    self.x.p,
+                    &self.x.st.exits,
+                    self.readers,
+                    self.cur_ir,
+                    out,
+                ))
+        {
+            return Ok(self.helper_reads_own(x, r));
+        }
         Ok(if float { self.as_int(r) } else { r })
     }
 
@@ -4352,20 +4572,6 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.new_block()
             });
-        }
-        // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
-        // that count to a literal (`super::counted`): they end by what
-        // the code states.
-        let mut counted = None;
-        for &b in &order {
-            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
-            if header {
-                let blk = self.block[b].expect("reachable");
-                let phi = self.s.m.phi(blk, self.s.t.i32);
-                self.counters.insert(b, (phi, Vec::new()));
-            }
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -7582,7 +7788,7 @@ impl<'a> Lower<'a> {
     /// first lane's value, run the lanes with that value, take them out of EXEC) serves helper
     /// lanes too. On the host, wave operations leave helper lanes out: once only helper lanes
     /// are left in such a loop, `WaveReadLaneFirst` reads no lane, no lane matches, and the loop
-    /// runs to [`LOOP_LIMIT`] in every such lane: draws of 0.3 to 1.3 s each, then DEVICE_HUNG.
+    /// can run indefinitely in those lanes and hang the device.
     /// With its own value a helper lane matches in the first pass and leaves; what a helper lane
     /// computes only feeds derivatives, and its stores are dropped.
     fn helper_reads_own(&mut self, own: V, first: V) -> V {
@@ -15501,15 +15707,7 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
-            LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
-            }
-            LaneExit::Jump(t) => {
-                self.enter_loop(b, t, self.cur);
-                Term::Br(self.block[t].expect("reachable"))
-            }
+            LaneExit::Jump(t) => Term::Br(self.block[t].expect("reachable")),
             LaneExit::Branch {
                 when,
                 taken,
@@ -15596,34 +15794,9 @@ impl<'a> Lower<'a> {
                     }
                     _ => cond,
                 };
-                // A back edge is taken only below the iteration limit.
-                let back =
-                    |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
-                // (No `xor` of a compare: a loop exit testing one hung the
-                // AMD driver.)
-                let cond = if back(self, taken) {
-                    let ok = self.count_iteration(taken, pred::IULT);
-                    self.s.m.bin(self.cur, Bin::And, cond, ok)
-                } else if back(self, not_taken) {
-                    let stop = self.count_iteration(not_taken, pred::IUGE);
-                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
-                } else {
-                    cond
-                };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
-                for (to, via) in [(taken, t), (not_taken, f)] {
-                    if !back(self, to) {
-                        // From an edge block, or from here.
-                        let from = if Some(via) == self.block[to] {
-                            self.cur
-                        } else {
-                            via
-                        };
-                        self.enter_loop(b, to, from);
-                    }
-                }
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
@@ -15638,82 +15811,8 @@ impl<'a> Lower<'a> {
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
-        if super::loop_report() {
-            // (a back edge with the loop report ends in a later block: `count_iteration`)
-            self.tail[b] = Some(self.cur);
-        }
         self.s.m.terminate(self.cur, term);
         Ok(())
-    }
-
-    /// A forward edge into loop header `to` (from DXIL block `via`) starts
-    /// its count at 0.
-    fn enter_loop(&mut self, _from: usize, to: usize, via: usize) {
-        if let Some((_, incoming)) = self.counters.get_mut(&to) {
-            let z = self.s.m.i32(0);
-            incoming.push((z, via));
-        }
-    }
-
-    /// A back edge to header `to` (a back edge keeps its block, no
-    /// critical-edge block): the count goes up; the result compares it with
-    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
-    fn count_iteration(&mut self, to: usize, p: u8) -> V {
-        let c = self.cur;
-        let (phi, _) = self.counters[&to];
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(c, Bin::Add, phi, one);
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
-        if super::loop_report() {
-            // The loop report: the lanes the limit stops here say which
-            // program and loop, in a block only they run. The back edge
-            // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
-            let at = self.begin_guarded(Some(stop));
-            let offset = self.x.p.blocks[to].offset as u32;
-            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
-            self.end_guarded(at, &[]);
-        }
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
-    }
-
-    /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
-    fn abort_block(&mut self) -> usize {
-        if let Some(a) = self.abort {
-            return a;
-        }
-        let a = self.s.m.new_block();
-        if self.s.pixel {
-            let t = self.s.m.bool(true);
-            self.s
-                .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
-        }
-        self.s.m.terminate(a, Term::Ret);
-        self.abort = Some(a);
-        a
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.
@@ -15838,9 +15937,6 @@ impl<'a> Lower<'a> {
             if let Some(&(v, _, why)) = zeroed.iter().find(|z| live.contains(&(z.0, z.1))) {
                 return Err(Stop::Retry(v, why));
             }
-        }
-        for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
-            self.s.m.set_phi(phi, incoming);
         }
         Ok(())
     }

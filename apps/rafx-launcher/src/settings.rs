@@ -1,5 +1,5 @@
 //! What the launcher remembers between runs, in
-//! `%LOCALAPPDATA%\RafxVictory\launcher.json`.
+//! `%LOCALAPPDATA%\RafxNvidiaBenchmark\launcher.json`.
 
 use std::path::{Path, PathBuf};
 
@@ -56,6 +56,37 @@ impl InputKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PerfCorner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl PerfCorner {
+    pub const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Superior esquerdo",
+            Self::TopRight => "Superior direito",
+            Self::BottomLeft => "Inferior esquerdo",
+            Self::BottomRight => "Inferior direito",
+        }
+    }
+
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::TopLeft => "tl",
+            Self::TopRight => "tr",
+            Self::BottomLeft => "bl",
+            Self::BottomRight => "br",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -72,6 +103,9 @@ pub struct Settings {
     pub view_heap_uncapped: bool,
     /// Discord Rich Presence: whether it shows.
     pub discord: bool,
+    pub perf_visible: bool,
+    pub perf_scale: u32,
+    pub perf_corner: PerfCorner,
     /// How the title is started (the same options the package's scripts read).
     pub start: StartOptions,
     /// The pipeline compiler's worker count: the runtime's own when unset.
@@ -93,6 +127,9 @@ impl Default for Settings {
             amd_guard: false,
             view_heap_uncapped: false,
             discord: true,
+            perf_visible: true,
+            perf_scale: 100,
+            perf_corner: PerfCorner::default(),
             start: StartOptions::default(),
             compile_threads: CompileThreads::Auto,
             record_threads: RecordThreads::Auto,
@@ -338,14 +375,14 @@ impl RecordThreads {
 pub const STREAM_BUDGETS: [u32; 5] = [0, 1500, 2000, 2500, 3000];
 
 /// The project's address, for the launcher's Discord presence and about card.
-pub const REPO_URL: &str = "https://github.com/FaelSemW/Rafx-Nvidia";
+pub const REPO_URL: &str = "https://github.com/FaelSemW";
 
 /// The folder everything Rafx keeps for the user lives in.
 pub fn base_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("RafxVictory")
+        .join("RafxNvidiaBenchmark")
 }
 
 impl Settings {

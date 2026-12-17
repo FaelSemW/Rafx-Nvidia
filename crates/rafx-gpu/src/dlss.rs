@@ -145,6 +145,14 @@ fn asked_for() -> u64 {
 /// (`+0x2219650`) on a Series S rendering at the output's size (Native /
 /// DLAA), so there a native scale is answered as Quality (0.667).
 fn asked_scale() -> f32 {
+    // The launcher profile is fixed even before the first title settings reset.
+    static QUALITY: OnceLock<bool> = OnceLock::new();
+    if *QUALITY.get_or_init(|| {
+        std::env::var("RAFX_UPSCALER_SCALE").as_deref() == Ok("quality")
+            && std::env::var("RAFX_UPSCALER").as_deref() == Ok("dlss")
+    }) {
+        return 2.0 / 3.0;
+    }
     let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
     if scale >= NATIVE && crate::console::current() == crate::console::Console::SeriesS {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -290,11 +298,25 @@ pub(crate) fn render_ratio() -> Option<f32> {
     (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
+fn needs_dlss_reset_sync(previous: u64, asked: u64) -> bool {
+    previous != NOT_TAKEN && previous != asked
+        && (upscaler_of(previous) == DLSS || upscaler_of(asked) == DLSS)
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    let previous = TAKEN.load(Relaxed);
+    if needs_dlss_reset_sync(previous, asked) {
+        // The title rebuilds the render targets after this callback. Finish
+        // outstanding writes and copy-back before those allocations can be
+        // reused at the new render size, as on a swap-chain resize.
+        crate::host::settle_for_fence();
+        crate::host::invalidate_target_views();
+        tracing::info!("DLSS: queued work settled before the live render-size reset");
+    }
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);

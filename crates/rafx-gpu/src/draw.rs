@@ -467,7 +467,7 @@ pub(crate) struct State {
     /// ([`Seen`]).
     seen: Seen,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
+    /// address; 0 for none, 0) â†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
@@ -1664,9 +1664,9 @@ const LIST_MOST: u32 = 1 << 14;
 
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
-/// many. Entry k, at `table` + 32·k, is at or past the heap's start as
+/// many. Entry k, at `table` + 32Â·k, is at or past the heap's start as
 /// `table` is, so it lies in the heap exactly when it is below the heap's
-/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
+/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end âˆ’ table) / 32).
 /// Found once for a table, so that no entry's test divides; past these, an
 /// entry has no record (`State::list_entry` names the null slot).
 fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
@@ -2123,7 +2123,7 @@ struct Span<T = crate::shadow::Shadow> {
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
-/// slots, spans and copies — the stale state is the worse half of the bug.
+/// slots, spans and copies â€” the stale state is the worse half of the bug.
 static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
@@ -3892,7 +3892,7 @@ impl State {
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
-        // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
+        // all stages (VS/MS + PS) instead of repeating it 2â€“3Ã— per draw.
         let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
             match self.heaps[0] {
                 0 => None,
@@ -5660,28 +5660,26 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// Runs a mesh dispatch with the title's original dimensions.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         self.rect_indirect_cache = None;
         if self.masked_out() {
             return;
         }
-        // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
+        if [x, y, z].iter().any(|&groups| groups > 65_535)
+            || u64::from(x) * u64::from(y) * u64::from(z) > (1 << 22)
+        {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
-        } else {
-            x
-        };
+            SAID.call_once(|| tracing::error!(x, y, z, "mesh dispatch exceeds host D3D12 dimensions"));
+            self.queried(list, false);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true);
         if ran {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            list.note_op(|| self.op_text(format!("mesh {x} Ã— {y} Ã— {z}"), false));
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("mesh"));
             #[cfg(feature = "diagnostics")]
@@ -5689,11 +5687,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
-            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            let recorded = self.record_before(list, false, || format!("mesh {x} Ã— {y} Ã— {z}"));
             list.note_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            unsafe { list.list7.DispatchMesh(x, y, z) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -6088,7 +6086,7 @@ impl State {
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
             // standing table without acquiring `thin::table_reading` RwLock,
-            // without `lent` / 2× `built_mut` / 2× 256B `mem::replace`, and
+            // without `lent` / 2Ã— `built_mut` / 2Ã— 256B `mem::replace`, and
             // without calling `stand()`. Handles clean count changes, non-zero
             // `built.owed` with no stage overlap, and non-empty `built.bytes`
             // with no slot-bit overlap.
@@ -6140,6 +6138,8 @@ impl State {
                     None
                 };
                 if !needs_byte_views || cached_own.is_some() {
+                    #[cfg(feature = "diagnostics")]
+                    let pipeline = self.pipeline;
                     if let Some(built) = self.built_mut_opt(compute, at) {
                         if built.counts != now {
                             if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
@@ -6182,7 +6182,7 @@ impl State {
                                     && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
                                 {
                                     let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
                                 }
                             }
                         }
@@ -7415,7 +7415,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("draw"));
+            list.note_program(|| format!("{} vertices={count} instances={instances} first={from} base={first_instance} epoch={}",
+                self.program_text("draw"), list.indirect_epoch()));
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -7627,6 +7628,28 @@ impl State {
 }
 
 impl State {
+    /// Sample only the console-specific command. Its argument ABI is
+    /// independent of the ordinary ExecuteIndirect signature.
+    pub(crate) fn sample_mesh_x(&mut self, list: &HostList, address: u64, command: String) {
+        let Some(host) = crate::host::host() else { return };
+        // A wider lookup can select a different overlapping allocation.
+        // Match the exact span requested by ExecuteIndirect.
+        let len = std::mem::size_of::<D3D12_DISPATCH_MESH_ARGUMENTS>() as u64;
+        let Some(args) = self.memo.find(address, len, Asker::Indirect) else {
+            tracing::warn!(command, "DispatchMeshX: no mapped argument range");
+            return;
+        };
+        let Some(buffer) = host.read_back_buffer(crate::hostmem::Pool::Diagnostics, len) else { return };
+        args.refresh(list, address, len, Ask::sized(Who::Indirect, len));
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        // SAFETY: the guest lookup bounds the source. The list holds both
+        // resources until reset and the readback is consumed after landing.
+        unsafe { list.list.CopyBufferRegion(&buffer, 0, &args.buffer, args.offset(address), len) };
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        list.keep_mesh_sample(buffer, command, len as usize);
+        list.note_gpu_work();
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the

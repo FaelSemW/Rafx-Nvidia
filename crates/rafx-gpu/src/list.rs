@@ -2386,35 +2386,80 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = rafx_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
-        }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x, y, z));
     }
-    /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
+    // An indirect mesh record belongs to GPU memory. Keep its three
+    // dimensions intact and resolve the address through the normal binder.
+    fn mesh_record(address: u64) -> Option<(u32, u32, u32)> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DISPATCH_MESH_ARGUMENTS, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+        };
+        let stride = std::mem::size_of::<D3D12_DISPATCH_MESH_ARGUMENTS>() as u32;
+        if address == 0 || !address.is_multiple_of(4) {
+            return None;
+        }
+        address.checked_add(u64::from(stride))?;
+        Some((D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32, stride, 1))
+    }
+
+    #[test]
+    fn mesh_record_preserves_the_full_xyz_layout_and_checks_the_address() {
+        assert_eq!(mesh_record(0x1004), Some((10, 12, 1)));
+        assert_eq!(mesh_record(0), None);
+        assert_eq!(mesh_record(0x1002), None);
+        assert_eq!(mesh_record(u64::MAX - 3), None);
+    }
+
+    /// DispatchMeshX has a direct X count or a GPU argument address.
+    /// The additional console metadata has no verified host binding yet.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
-        _flags: u64,
+        flags: u64,
         indirect: u64,
-        _payload: u64,
+        payload: u64,
     ) {
+        use std::sync::atomic::Ordering::Relaxed;
         let _zone = rafx_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if indirect != 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+        if indirect == 0 {
+            with_state(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+
+        let extended = flags != 0 || payload != 0;
+        let ordinal = super::MESH_X[usize::from(extended)].fetch_add(1, Relaxed);
+        if extended && ordinal == 0 {
+            tracing::warn!(flags, payload, x, "DispatchMeshX: using XYZ record; extra metadata has no verified mapping");
+        }
+        let mut ran = false;
+        if let Some(record) = mesh_record(indirect) {
+            with_state(this, |list, state| {
+                if ordinal < 16 {
+                    state.sample_mesh_x(list, indirect, format!(
+                        "frame={} x={x} flags={flags:#x} address={indirect:#x} payload={payload:#x}",
+                        crate::frame::current()
+                    ));
+                }
+                ran = state.execute_indirect(list, record, indirect, None);
+                state.queried(list, ran);
+                #[cfg(feature = "diagnostics")]
+                crate::capture::op(std::ptr::from_ref(list) as usize, || {
+                    format!("DispatchMeshX x={x} flags={flags:#x} arguments={indirect:#x} payload={payload:#x} recorded={ran}")
+                });
+            });
+        }
+        if !ran {
+            super::INDIRECT.fetch_add(1, Relaxed);
+            let failures = super::MESH_X_FAILED.fetch_add(1, Relaxed) + 1;
+            if failures.is_power_of_two() {
+                tracing::warn!(failures, flags, payload, indirect, "DispatchMeshX: indirect command could not be recorded");
+            }
+        }
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2471,6 +2516,9 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if kind == 10 {
+                MESH_SIGNATURE[usize::from(!ran)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
@@ -2512,9 +2560,24 @@ extern "system" fn execute_indirect(
     }
 }
 
+// Lifetime counts keep rare console calls visible even when rounded
+// per-frame statistics show zero drops.
+static MESH_X: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static MESH_X_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_SIGNATURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Indirect executions dropped since the last call.
 pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::info!(
+        mesh_x_plain = MESH_X[0].load(Relaxed),
+        mesh_x_with_metadata = MESH_X[1].load(Relaxed),
+        mesh_x_failed = MESH_X_FAILED.load(Relaxed),
+        signature_handled = MESH_SIGNATURE[0].load(Relaxed),
+        signature_failed = MESH_SIGNATURE[1].load(Relaxed),
+        "indirect mesh totals"
+    );
+    INDIRECT.swap(0, Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {

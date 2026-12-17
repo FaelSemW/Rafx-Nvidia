@@ -121,12 +121,35 @@ pub(crate) fn srv(
     };
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
+    let _ = try_bytes(by_offset, buffer, desc, view.FirstElement * element, u64::from(view.NumElements) * element, at);
+}
+
+/// Typed SRVs can begin between whole elements of the host allocation.
+/// Try the exact byte interval. On refusal the caller still owns the slot
+/// and must install an aligned alias or a null descriptor.
+pub(crate) fn exact_typed(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    offset: u64,
+    size: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    by_offset(device).is_some_and(|api| try_bytes(api, buffer, desc, offset, size, at))
+}
+
+fn try_bytes(
+    by_offset: &ByOffset, buffer: &ID3D12Resource, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    offset: u64, size: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    // SAFETY: both callers supply buffer SRVs.
+    let view = unsafe { desc.Anonymous.Buffer };
     let by_bytes = Desc {
         format: desc.Format,
         dimension: BYTE_OFFSET,
         mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
+        offset,
+        size,
         stride: view.StructureByteStride,
         flags: view.Flags,
     };
@@ -149,4 +172,5 @@ pub(crate) fn srv(
             );
         });
     }
+    made.is_ok()
 }

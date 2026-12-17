@@ -19,7 +19,7 @@ impl RunKind {
     pub fn label(self) -> &'static str {
         match self {
             RunKind::Play => "Jogo aberto",
-            RunKind::Precompile => "Pré-compilando shaders",
+            RunKind::Precompile => "PrÃ©-compilando shaders",
         }
     }
 }
@@ -79,12 +79,15 @@ pub struct Runner {
     pub exit: Option<ExitStatus>,
     pub started: Instant,
     pub last_output: Instant,
-    /// The run's log in `RafxVictory\logs`, when it could be opened.
+    /// The run's log in `RafxNvidiaBenchmark\logs`, when it could be opened.
     log_file: Option<std::fs::File>,
 }
 
 impl Runner {
     fn spawn(kind: RunKind, mut command: Command) -> std::io::Result<Runner> {
+        if let Some(dir) = crate::deps::dlss_model_dir() {
+            command.env("RAFX_DLSS_PATH", dir);
+        }
         command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
         #[cfg(windows)]
         {
@@ -132,29 +135,27 @@ impl Runner {
             .arg("--console")
             .arg(settings.console.flag())
             .env("RAFX_GAME_DIR", game_dir(game))
+            .env("RAFX_DATA_DIR", crate::settings::base_dir().join("data"))
+            .env("RAFX_CACHE_DIR", crate::settings::base_dir().join("cache"))
             .env("RAFX_MNK", settings.input.controls())
             .env("RAFX_PROMPTS", settings.input.prompts())
             .env("RAFX_DUALSENSE", if settings.input == crate::settings::InputKind::PlayStation { "1" } else { "0" })
             .env("RAFX_DS_SDL", "0")
-            // The crash log asked for it: on a device removal it names the
-            // command each list stopped at and the faulting GPU address.
-            .env("RAFX_D3D12_DRED", "1")
             .env("RAFX_HIDE_PIPELINE_BANNER", "1")
             .env("RAFX_OVERLAY_THEME", "bg=0d0815;bg-elevated=1a1127;surface=211732;surface-hover=2a1d40;border=2e2144;border-strong=3a2953;fg=f5effb;fg-muted=a593bc;fg-subtle=6f6087;accent=f4a3c8;ok=93e6c2;warn=f3c874;danger=f4829c")
             .env("RAFX_DISPLAY_MODE", "borderless");
+        command
+            .env("RAFX_PERF_OVERLAY", if settings.perf_visible { "mini" } else { "off" })
+            .env("RAFX_PERF_LAYOUT", format!("{},{}", settings.perf_corner.value(), settings.perf_scale.clamp(75, 175)));
         let start = &settings.start;
-        if let Some(value) = start.fps.value() {
-            command.env("RAFX_FRAME_RATE", value);
-        }
-        if let Some(value) = start.resolution.value() {
-            command.env("RAFX_RESOLUTION", value);
-        }
-        if let Some(value) = start.upscaler.value() {
-            command.env("RAFX_UPSCALER", value);
-        }
-        if let Some(value) = start.scale.value() {
-            command.env("RAFX_UPSCALER_SCALE", value);
-        }
+        command
+            .env("RAFX_D3D12_DRED", "1")
+            .env("RAFX_WAIT_PIPELINES", "1")
+            .env("RAFX_FRAME_RATE", "30")
+            .env("RAFX_RESOLUTION", "1920x1080")
+            .env("RAFX_UPSCALER", "dlss")
+            .env("RAFX_UPSCALER_SCALE", "quality")
+            .env("RAFX_FRAME_GENERATION", "off");
         if start.stream_budget > 0 {
             command.arg("--stream-budget").arg(start.stream_budget.to_string());
         }
@@ -166,9 +167,6 @@ impl Runner {
         }
         if crate::deps::fsr_present() {
             command.env("RAFX_FSR_PATH", crate::deps::fsr_dir());
-        }
-        if crate::deps::dlss_present() {
-            command.env("RAFX_DLSS_PATH", crate::deps::dlss_dir());
         }
         if settings.view_heap_uncapped {
             command.env("RAFX_VIEW_HEAP", "uncapped");
@@ -194,6 +192,8 @@ impl Runner {
             .arg("--console")
             .arg(settings.console.flag())
             .env("RAFX_GAME_DIR", game_dir(game))
+            .env("RAFX_DATA_DIR", crate::settings::base_dir().join("data"))
+            .env("RAFX_CACHE_DIR", crate::settings::base_dir().join("cache"))
             .env("RAFX_HIDE_PIPELINE_BANNER", "1")
             .env("RAFX_WINDOW_HIDDEN", "1");
         if let Some(value) = settings.compile_threads.value() {
@@ -385,7 +385,7 @@ fn elevate_nv_profile(heap_mb: u32) -> ProfileEvent {
         if code == 0x8007_04C7 {
             return ProfileEvent::Cancelled;
         }
-        return ProfileEvent::Failed(format!("o pedido de administrador não abriu (0x{code:08X})"));
+        return ProfileEvent::Failed(format!("o pedido de administrador nÃ£o abriu (0x{code:08X})"));
     }
     if info.hProcess.is_invalid() {
         return ProfileEvent::Failed("sem processo para acompanhar".to_owned());
@@ -401,20 +401,20 @@ fn elevate_nv_profile(heap_mb: u32) -> ProfileEvent {
         } else if wait == WAIT_TIMEOUT {
             ProfileEvent::Failed("O driver demorou para responder. Reabra o launcher para consultar o valor.".to_owned())
         } else {
-            ProfileEvent::Failed("Não foi possível confirmar a alteração no driver NVIDIA.".to_owned())
+            ProfileEvent::Failed("NÃ£o foi possÃ­vel confirmar a alteraÃ§Ã£o no driver NVIDIA.".to_owned())
         }
     }
 }
 
 #[cfg(not(windows))]
 fn elevate_nv_profile(_heap_mb: u32) -> ProfileEvent {
-    ProfileEvent::Failed("O perfil NVIDIA só existe no Windows.".to_owned())
+    ProfileEvent::Failed("O perfil NVIDIA sÃ³ existe no Windows.".to_owned())
 }
 
-/// Opens `RafxVictory\logs\play.log` for this run, with a dated header.
+/// Opens `RafxNvidiaBenchmark\logs\play-nvidia-fire-v5.log` for this run, with a dated header.
 fn open_log() -> Option<std::fs::File> {
     use std::io::Write as _;
-    let path = crate::settings::base_dir().join("logs").join("play.log");
+    let path = crate::settings::base_dir().join("logs").join("play-nvidia-fire-v5.log");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

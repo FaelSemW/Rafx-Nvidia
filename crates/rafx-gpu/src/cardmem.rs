@@ -162,6 +162,14 @@ fn look() -> (Option<Figures>, u64) {
     (l.figures, l.heaps)
 }
 
+// Recording and submission threads only need a pressure hint. Avoid
+// taking LOOK under the submission lock or querying DXGI on each call.
+static OVER_LOCAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn over_local_budget() -> bool {
+    OVER_LOCAL.load(Relaxed)
+}
+
 fn refresh_look(l: &mut Look) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
@@ -173,6 +181,10 @@ fn refresh_look(l: &mut Look) {
         system,
         used,
     });
+    let over = l.figures.is_some_and(|f| f.budget > 0 && f.used >= f.budget);
+    if OVER_LOCAL.swap(over, Relaxed) != over {
+        tracing::info!(over, "VRAM: local budget pressure changed");
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));

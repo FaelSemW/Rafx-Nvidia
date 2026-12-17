@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-$env:RAFX_BUILD_ID = "nvidia-8c65543"
+$env:RAFX_BUILD_ID = "nvidia-8c65543-rt-mesh-experimental"
 cargo build --release --locked -p rafx
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $stage = Join-Path $PSScriptRoot ("target\bundle-nvidia-" + [guid]::NewGuid().ToString("N"))
@@ -21,5 +21,5 @@ try {
     $env:RAFX_RUNTIME_DIR = $previous
 }
 New-Item -ItemType Directory -Path "dist" -Force | Out-Null
-Copy-Item "target\release\rafx-launcher.exe" "dist\RAFx-NVIDIA.exe"
-Get-FileHash "dist\RAFx-NVIDIA.exe", (Join-Path $stage "rafx.exe")
+Copy-Item "target\release\rafx-launcher.exe" "dist\RAFx-NVIDIA-RT-Mesh-Experimental.exe"
+Get-FileHash "dist\RAFx-NVIDIA-RT-Mesh-Experimental.exe", (Join-Path $stage "rafx.exe")

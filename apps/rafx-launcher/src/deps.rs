@@ -138,9 +138,24 @@ pub fn dlss_dir() -> PathBuf {
     crate::settings::base_dir().join("bin").join("dlss")
 }
 
-/// Whether DLSS and its frame generation are there.
+fn model_present(dir: &Path) -> bool {
+    dir.join("nvngx_dlss.dll").metadata().is_ok_and(|file| file.is_file() && file.len() > 0)
+}
+
+/// Super Resolution works independently of the optional frame generation DLL.
+pub fn dlss_model_dir() -> Option<PathBuf> {
+    let runtime = crate::runner::rafx_exe();
+    let parent = runtime.parent()?;
+    std::env::var_os("RAFX_DLSS_PATH")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .into_iter()
+        .chain([dlss_dir(), parent.join("dlss"), parent.to_path_buf()])
+        .find(|dir| model_present(dir))
+}
+
 pub fn dlss_present() -> bool {
-    ["nvngx_dlss.dll", "nvngx_dlssg.dll"].iter().all(|name| dlss_dir().join(name).is_file())
+    dlss_model_dir().is_some()
 }
 
 /// Fetches the DLSS files from NVIDIA's own GitHub in a thread of its own,
@@ -153,7 +168,7 @@ pub fn download_dlss(tx: Sender<String>) {
             return;
         }
         let _ = tx.send(format!("NVIDIA Streamline {DLSS_TAG}, de github.com/NVIDIA-RTX/Streamline"));
-        if dlss_present() {
+        if DLSS_FILES.iter().all(|name| dir.join(name).is_file()) {
             let _ = tx.send("DLSS já está lá".to_owned());
             return;
         }
@@ -199,8 +214,8 @@ fn extract_dlss(zip: &Path, dir: &Path, tx: &Sender<String>) -> Result<(), Strin
         got += 1;
         let _ = tx.send(format!("{name}: {:.1} MB ok", std::fs::metadata(&to).map_or(0, |m| m.len()) as f64 / 1_048_576.0));
     }
-    if got == 0 {
-        return Err("nenhuma DLL do DLSS no pacote".to_owned());
+    if got == 0 || !model_present(dir) {
+        return Err("nvngx_dlss.dll ausente no pacote".to_owned());
     }
     Ok(())
 }
@@ -208,6 +223,19 @@ fn extract_dlss(zip: &Path, dir: &Path, tx: &Sender<String>) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::FILES;
+
+    #[test]
+    fn dlss_super_resolution_does_not_require_frame_generation() {
+        let dir = std::env::temp_dir().join(format!("rafx-sr-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("nvngx_dlss.dll");
+        std::fs::write(&file, []).unwrap();
+        assert!(!super::model_present(&dir));
+        std::fs::write(&file, b"fixture").unwrap();
+        assert!(super::model_present(&dir));
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn every_file_is_named_and_hashed() {

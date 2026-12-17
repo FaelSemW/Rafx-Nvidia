@@ -602,7 +602,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 }
 
 /// The commit headroom on the host in bytes: the memory the system could
-/// still hand out before the commit limit — RAM plus the pagefile — is
+/// still hand out before the commit limit â€” RAM plus the pagefile â€” is
 /// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
 /// of [`available_physical_ram`] for a caller that must not push a host
 /// into the pagefile: free physical RAM alone says nothing about the
@@ -1690,6 +1690,9 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                tracing::info!(markers = dred_markers(), "DRED: native breadcrumbs and page faults enabled");
+            } else {
+                tracing::warn!("DRED: native device removal settings unavailable");
             }
         }
         let mut device: Option<ID3D12Device> = None;
@@ -1704,7 +1707,7 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         if device.is_none() {
-            return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "RAFx NVIDIA requer uma GPU NVIDIA compatível com D3D12"));
+            return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "RAFx NVIDIA requer uma GPU NVIDIA compatÃ­vel com D3D12"));
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
@@ -2179,22 +2182,23 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
+// A page is never overwritten. Each recording retains its page through GPU completion.
 const PLANE_VIEWS: u32 = 256;
 
-/// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
-    step: u32,
-    next: AtomicU32,
+    page: Mutex<Option<(ID3D12DescriptorHeap, u32, u32)>>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
+}
+
+fn plane_range(used: u32, capacity: u32, count: u32) -> Option<u32> {
+    used.checked_add(count).filter(|end| *end <= capacity)
+}
+
+#[test]
+fn depth_views_never_wrap_into_live_slots() {
+    assert_eq!(plane_range(254, 256, 2), Some(256));
+    assert_eq!(plane_range(255, 256, 2), None);
+    assert_eq!(plane_range(u32::MAX, u32::MAX, 1), None);
 }
 
 /// The pass's root signature and pipeline for one kind of twin and one
@@ -2208,31 +2212,10 @@ unsafe impl Sync for PlanePass {}
 
 fn plane_pass() -> Option<&'static PlanePass> {
     static PASS: OnceLock<Option<PlanePass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let host = host()?;
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: plain heap creation and queries.
-        unsafe {
-            let views: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .ok()?;
-            Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
-                made: Mutex::default(),
-            })
-        }
-    })
-    .as_ref()
+    PASS.get_or_init(|| Some(PlanePass {
+        page: Mutex::default(),
+        made: Mutex::default(),
+    })).as_ref()
 }
 
 /// Compiles function `entry` of `source` for `target` with the system's
@@ -2378,7 +2361,7 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    owner: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
@@ -2404,10 +2387,44 @@ fn record_plane_pass(
     if slice_count == 0 || mip_count == 0 {
         return;
     }
-    // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
+    let list = &owner.list;
+    let count = slice_count * mip_count;
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    let (views, first) = {
+        let mut page = pass.page.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((heap, used, capacity)) = page.as_mut()
+            && let Some(end) = plane_range(*used, *capacity, count)
+        {
+            let first = *used;
+            *used = end;
+            (heap.clone(), first)
+        } else {
+            let capacity = PLANE_VIEWS.max(count);
+            // SAFETY: the device owns this new shader-visible page.
+            let result = unsafe { host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind, NumDescriptors: capacity,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0,
+            }) };
+            let heap = match result {
+                Ok(heap) => heap,
+                Err(error) => {
+                    tracing::error!(%error, capacity, "depth plane descriptor allocation failed");
+                    return;
+                }
+            };
+            *page = Some((heap.clone(), count, capacity));
+            (heap, 0)
+        }
+    };
+    owner.keep(&views);
+    // SAFETY: the page is held by this list and the selected range fits it.
+    let (cpu_base, gpu_base, step) = unsafe {
+        (views.GetCPUDescriptorHandleForHeapStart().ptr, views.GetGPUDescriptorHandleForHeapStart().ptr,
+         host.device.GetDescriptorHandleIncrementSize(kind))
+    };
     // SAFETY: an open list and live pass objects (alive for the process).
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetDescriptorHeaps(&[Some(views.clone())]);
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.IASetPrimitiveTopology(
@@ -2417,7 +2434,7 @@ fn record_plane_pass(
     let mut last_dims: (u32, u32) = (0, 0);
     for slice in 0..slice_count {
         for mip in 0..mip_count {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let slot = first + slice * mip_count + mip;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -2447,10 +2464,10 @@ fn record_plane_pass(
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+                ptr: cpu_base + (slot * step) as usize,
             };
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+                ptr: gpu_base + u64::from(slot * step),
             };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
@@ -2476,6 +2493,9 @@ fn record_plane_pass(
                         bottom: height as i32,
                     }]);
                     last_dims = (width, height);
+                }
+                if dred_markers() {
+                    owner.marker(format!("depth twin slice={slice} mip={mip} slot={slot} {width}x{height}"), None);
                 }
                 list.DrawInstanced(3, 1, 0, 0);
             }
@@ -2615,6 +2635,12 @@ pub(crate) fn dred_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("RAFX_D3D12_DRED").is_some())
 }
 
+/// Native DRED can track progress without allocating marker strings per draw.
+fn dred_markers() -> bool {
+    static MARKERS: OnceLock<bool> = OnceLock::new();
+    *MARKERS.get_or_init(|| dred_on() && std::env::var_os("RAFX_D3D12_DRED").is_none_or(|v| v != "light"))
+}
+
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
 /// budget buffers, a run late).
@@ -2696,7 +2722,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || std::env::var_os("RAFX_NAME_OBJECTS").is_some()
+        dred_markers() || aftermath_wanted() || std::env::var_os("RAFX_NAME_OBJECTS").is_some()
     })
 }
 
@@ -3653,6 +3679,7 @@ struct Deferred {
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    mesh_samples: Vec<(ID3D12Resource, String, usize)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3756,6 +3783,7 @@ impl Deferred {
             texture_backs,
             readbacks,
             readback_backs,
+            mesh_samples,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -3783,6 +3811,7 @@ impl Deferred {
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
+        mesh_samples.clear();
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
@@ -5960,7 +5989,7 @@ fn late_helper() {
             line.poke = false;
         }
         let _zone = rafx_tracy::zone!("queues looked at after a landing");
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
 
@@ -6495,6 +6524,24 @@ fn read_backs(list: &HostList) {
     let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
+    }
+    // The list has landed. Keep the resources until reset for list replay.
+    for (buffer, command, size) in &list.deferred().mesh_samples {
+        let mut data = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: *size };
+        // SAFETY: each readback allocation has exactly size bytes and the
+        // queue fence covers its copy. Only the owned word vector escapes.
+        unsafe {
+            if buffer.Map(0, Some(&range), Some(&mut data)).is_err() || data.is_null() {
+                tracing::warn!(command, "DispatchMeshX: readback failed");
+                continue;
+            }
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), *size);
+            let words: Vec<_> = bytes.chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+            buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            tracing::info!(command, ?words, "DispatchMeshX: GPU argument sample");
+        }
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -9782,6 +9829,9 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         };
+        // Snapshot once so a budget change cannot move the wait threshold.
+        // Send the complete submission and let the relay retire older lists.
+        let list_limit = if crate::cardmem::over_local_budget() { 64 } else { LATE_MOST };
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -9821,14 +9871,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= list_limit
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < list_limit);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -11757,7 +11807,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
@@ -11803,7 +11853,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !dred_markers() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -11829,7 +11879,7 @@ impl HostList {
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_on() {
+        if dred_markers() {
             self.marker(what(), None);
         }
     }
@@ -12215,6 +12265,10 @@ impl HostList {
         self.deferred().readbacks.clone()
     }
 
+    pub(crate) fn keep_mesh_sample(&self, buffer: ID3D12Resource, command: String, size: usize) {
+        self.deferred().mesh_samples.push((buffer, command, size));
+    }
+
     /// For `crate::copyback`: copies of readback objects recorded behind
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
@@ -12280,7 +12334,7 @@ impl HostList {
 
     /// Compact 16-byte aligned scratch allocation for raw `u32` table lists
     /// read through a whole-chunk `ByteAddressBuffer` SRV (`State::place`).
-    /// Cuts scratch consumption for small 1–16 word table lists by up to 16×,
+    /// Cuts scratch consumption for small 1â€“16 word table lists by up to 16Ã—,
     /// keeping a command list's tables in one chunk and avoiding cross-chunk copies.
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
@@ -14002,6 +14056,21 @@ impl Meter {
                 at(&steps, 0.95),
                 at(&steps, 1.0),
             );
+            let slow = times.partition_point(|&us| us <= 40_000);
+            if slow < times.len()
+                && let Some([own, shared]) = host().and_then(|host| host.video_memory_groups())
+            {
+                tracing::info!(
+                    frames = times.len(),
+                    over_40_ms = times.len() - slow,
+                    longest_ms = at(&times, 1.0),
+                    local_used_mib = own[1] >> 20,
+                    local_budget_mib = own[0] >> 20,
+                    shared_used_mib = shared[1] >> 20,
+                    outstanding_submissions = started().saturating_sub(finished()),
+                    "frame pacing: slow presents and current memory"
+                );
+            }
         }
         times.clear();
         self.intervals = times;
@@ -14302,6 +14371,10 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            if dred_markers() && let Some(mem) = crate::cardmem::figures() {
+                tracing::info!(used_mib = mem.used >> 20, budget_mib = mem.budget >> 20,
+                    system_mib = mem.system >> 20, "DRED local VRAM");
+            }
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

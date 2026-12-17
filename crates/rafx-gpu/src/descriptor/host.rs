@@ -2157,7 +2157,6 @@ impl HostHeap {
     /// The view host slot `index` was made from, in a few words, with the
     /// title and host addresses of a buffer view (diagnostics). "null" for
     /// a slot never made or left null.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
         if index >= self.count {
             return None;
@@ -2879,6 +2878,24 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
 /// made on instead of the copy's own (a typed view off the copy's elements,
 /// `crate::shadow::Shadow::on_element`), and the bytes its raw view begins
 /// early by.
+fn v4_interval(offset: u64, first: u64, count: u32, width: u64) -> Option<(u64, u64)> {
+    let start = offset.checked_add(first.checked_mul(12)?)?;
+    let size = u64::from(count).checked_mul(12)?;
+    (size != 0 && start.is_multiple_of(4) && start.checked_add(size)? <= width).then_some((start, size))
+}
+
+#[test]
+fn v4_keeps_exact_rgb32_offsets_and_checks_bounds() {
+    for offset in [37040, 42416] {
+        assert_eq!(v4_interval(offset, 0, 4, 65536), Some((offset, 48)));
+        assert_eq!(v4_interval(offset, 2, 3, offset + 60), Some((offset + 24, 36)));
+        assert_eq!(v4_interval(offset, 2, 3, offset + 59), None);
+    }
+    assert_eq!(v4_interval(1, 0, 1, 80), None);
+    assert_eq!(v4_interval(4, u64::MAX, 1, u64::MAX), None);
+    assert_eq!(v4_interval(u64::MAX - 3, 0, 1, u64::MAX), None);
+}
+
 fn buffer_srv_on(
     shadow: &crate::shadow::Shadow,
     address: u64,
@@ -2924,6 +2941,22 @@ fn buffer_srv_on(
         crate::nullviews::BUFFER_MADE[crate::nullviews::MADE_AS_FLOAT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let element = element_size(&desc);
+    if typed && element == 12 && !offset.is_multiple_of(12) {
+        let width = shadow.host_shape().0;
+        let first = structured.FirstElement;
+        let count = structured.NumElements;
+        if let Some((start, size)) = v4_interval(offset, first, count, width)
+            && buffer_view_ok(desc.Format, 0, count, 0, false, width - start, false)
+        {
+            let mut exact = desc;
+            exact.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            if crate::byteviews::exact_typed(&host()?.device, &shadow.buffer, &exact, start, size, at) {
+                static LOG: std::sync::Once = std::sync::Once::new();
+                LOG.call_once(|| tracing::info!(offset, start, size, "RGB32 SRV accepted at exact byte offset"));
+                return Some((None, 0));
+            }
+        }
+    }
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     // The host buffer the view is made on: the copy, or for a typed view
@@ -2939,6 +2972,7 @@ fn buffer_srv_on(
                 once!(
                     offset,
                     element,
+                    address, len, width = shadow.host_shape().0, grids = shadow.has_grids(),
                     "buffer view: not on an element of its host copy, left null"
                 );
                 let why = match () {

@@ -500,33 +500,31 @@ impl RafxApp {
             theme::paint_image(ui, rect, self.kuromi.texture(false));
             ui.label(RichText::new("Rafx").font(theme::display(20.0)).color(theme::PINK));
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if window_button(ui, WinButton::Close).clicked() {
-                    if self.runner.is_some() {
-                        self.cancel_run();
-                    }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                if window_button(ui, WinButton::Maximize).clicked() {
-                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                }
-                if window_button(ui, WinButton::Minimize).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
+            let buttons = 3.0 * 30.0;
+            let drag_width = (ui.available_width() - buttons - 8.0).max(0.0);
+            let (drag_rect, drag) = ui.allocate_exact_size(vec2(drag_width, 28.0), Sense::click_and_drag());
+            if drag.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag.double_clicked() {
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+            let _ = drag_rect;
 
-                let (_, drag) = ui.allocate_exact_size(
-                    vec2(ui.available_width().max(0.0), 28.0),
-                    Sense::click_and_drag(),
-                );
-                if drag.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            if window_button(ui, WinButton::Minimize).clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            if window_button(ui, WinButton::Maximize).clicked() {
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+            if window_button(ui, WinButton::Close).clicked() {
+                if self.runner.is_some() {
+                    self.cancel_run();
                 }
-                if drag.double_clicked() {
-                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                }
-            });
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         });
     }
 

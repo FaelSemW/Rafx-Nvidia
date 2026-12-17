@@ -20,7 +20,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, simple (FPS, frame time, 1% low), or full.
+/// The panel's mode: off, compact frame statistics, or full diagnostics.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
@@ -58,11 +58,6 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// The panel's size now.
-pub(crate) fn size() -> Size {
-    Size::of(toggles())
-}
-
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();
@@ -84,7 +79,6 @@ pub fn toggle() {
             }
         }
     }
-    super::painted::sized(Size::of(next));
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -284,21 +278,6 @@ fn cpu_percent() -> Option<(f32, f32, f32)> {
 
 pub(crate) use sampler::frame;
 pub(super) use sampler::{drawn, off_present};
-
-/// Frame generation now: frames shown for each of the title's (0: off),
-/// whether it is AMD's (one added to each), and whether presents count only
-/// the title's (the frames are then that many times the presents).
-pub(super) fn generation() -> (u32, bool, bool) {
-    if let Some((_, shown_each)) = crate::xefg::status() {
-        return (shown_each.max(1), false, true);
-    }
-    let each = crate::dlssfg::generated_each();
-    if each > 0 {
-        (each + 1, matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Fsr)), false)
-    } else {
-        (0, false, false)
-    }
-}
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
 /// `select_nth_unstable_by` for the mean duration of the slowest fraction.
@@ -539,11 +518,6 @@ mod sampler {
         if Size::of(toggles()) == Size::Off {
             return;
         }
-        if Size::of(toggles()) == Size::Simple {
-            // (The simple panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
-            return;
-        }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
         if Size::of(t) == Size::Off {
@@ -717,6 +691,26 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
+            if Size::of(self.toggles) == Size::Simple {
+                let (fps, frame_ms) = if n > 0 && sum > 0.0 {
+                    (format!("{:.0} FPS", n as f32 * 1000.0 / sum), format!("{:.1} ms", sum / n as f32))
+                } else {
+                    ("- FPS".into(), "- ms".into())
+                };
+                let low = super::frame_lows(self.minute.iter().copied())
+                    .map(|[ms, _, _]| format!("1% low {:.0}", 1000.0 / ms))
+                    .unwrap_or_else(|| "1% low -".to_owned());
+                let frame_column = fps.len() as u16 + 2;
+                let low_column = frame_column + frame_ms.len() as u16 + 2;
+                return Panel {
+                    columns: low_column + low.len() as u16,
+                    rows: vec![Row {
+                        band: Band::Plain,
+                        spans: vec![span(0, fps, Tone::Text), span(frame_column, frame_ms, Tone::Dim),
+                            span(low_column, low, Tone::Dim)],
+                    }],
+                };
+            }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
@@ -736,14 +730,6 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
-            if Size::of(self.toggles) == Size::Simple {
-                if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
-                    rows.push(line("1% low", rate_and_time(one), Tone::Value));
-                } else {
-                    rows.push(line("1% low", "-", Tone::Dim));
-                }
-                return Panel { columns: COLUMNS, rows };
-            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

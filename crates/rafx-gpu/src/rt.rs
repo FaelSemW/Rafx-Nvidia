@@ -3365,11 +3365,128 @@ mod indexed_table_tests {
     }
 }
 
+// Valid only within one rehydrate call. The source buffers can change
+// between calls even if their GPU addresses and layout are unchanged.
+#[derive(Hash, PartialEq, Eq)]
+struct StreamKey<'a> {
+    flags: u32,
+    geometry: Vec<[u64; 9]>,
+    decodes: &'a [(usize, (u64, u64), u32, bool)],
+    positions: &'a [(usize, (u64, u64), u32, u32)],
+    transforms: &'a [(usize, u64, [u32; 12])],
+}
+
+fn triangle_key(g: &D3D12_RAYTRACING_GEOMETRY_DESC) -> Option<[u64; 9]> {
+    if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+        return None;
+    }
+    // SAFETY: selected the triangle member above. Transform contents are
+    // compared separately, since each upload gets a different GPU address.
+    let t = unsafe { g.Anonymous.Triangles };
+    Some([g.Flags.0 as u64, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes,
+        t.VertexFormat.0 as u64, t.VertexCount.into(), t.IndexBuffer,
+        t.IndexFormat.0 as u64, t.IndexCount.into(), u64::from(t.Transform3x4 != 0)])
+}
+
+fn stream_sources(jobs: &[Job]) -> Vec<Option<usize>> {
+    let mut prior = HashMap::new();
+    jobs.iter().enumerate().map(|(i, j)| {
+        if j.top || j.geometries.is_empty() || j.count as usize != j.geometries.len()
+            || !j.posts.is_empty() || j.scratch.is_some() || j.block.is_some() {
+            return None;
+        }
+        let geometry = j.geometries.iter().map(triangle_key).collect::<Option<Vec<_>>>()?;
+        let key = StreamKey { flags: j.flags, geometry, decodes: &j.decodes,
+            positions: &j.positions, transforms: &j.transforms };
+        let source = *prior.entry(key).or_insert(i);
+        (source != i).then_some(source)
+    }).collect()
+}
+
+// Only clone an earlier successful build with a distinct, equally sized
+// allocation. An intervening write to its range invalidates the source.
+fn clone_source(ranges: &[(u64, u64)], source: usize, dest: u64, size: u64) -> Option<u64> {
+    let &(start, len) = ranges.get(source)?;
+    let end = start.checked_add(len)?;
+    if start == 0 || size != len || len == 0 || dest == 0
+        || ranges[source + 1..].iter().copied().chain([(dest, size)])
+            .any(|(a, n)| a < end && a.saturating_add(n) > start) {
+        return None;
+    }
+    Some(start)
+}
+
+#[test]
+fn reuse_requires_matching_vertices_indices_and_transforms() {
+    fn sample() -> Job {
+        let mut job = Job {
+            dest: 256,
+            top: false,
+            flags: 0,
+            count: 1,
+            geometries: Vec::new(),
+            decodes: Vec::new(),
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            instances: None,
+            array: None,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            block: None,
+            span: None,
+            scratch: None,
+            posts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        };
+        let mut triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC::default();
+        triangles.VertexBuffer.StartAddress = 1024;
+        triangles.VertexBuffer.StrideInBytes = 12;
+        triangles.VertexCount = 3;
+        job.geometries.push(D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: triangles },
+            ..Default::default()
+        });
+        job
+    }
+    let mut jobs = [sample(), sample()];
+    jobs[1].dest = 512;
+    assert_eq!(stream_sources(&jobs), [None, Some(0)]);
+    // SAFETY: sample constructs the triangle variant.
+    unsafe { jobs[1].geometries[0].Anonymous.Triangles.VertexBuffer.StartAddress = 4096; }
+    assert_eq!(stream_sources(&jobs), [None, None]);
+    jobs[1] = sample();
+    jobs[1].decodes.push((0, (4096, 0), 1, false));
+    assert_eq!(stream_sources(&jobs), [None, None]);
+    jobs[1].decodes.clear();
+    jobs[1].transforms.push((0, 1024, [1; 12]));
+    assert_eq!(stream_sources(&jobs), [None, None]);
+    jobs[1].transforms.clear();
+    jobs[1].top = true;
+    assert_eq!(stream_sources(&jobs), [None, None]);
+}
+
+#[test]
+fn reuse_rejects_aliases_and_intervening_writes() {
+    assert_eq!(clone_source(&[(256, 256)], 0, 512, 256), Some(256));
+    assert_eq!(clone_source(&[(256, 256)], 0, 256, 256), None);
+    assert_eq!(clone_source(&[(256, 256), (128, 256)], 0, 768, 256), None);
+    assert_eq!(clone_source(&[(256, 256)], 0, 768, 512), None);
+    assert_eq!(clone_source(&[], 0, 768, 256), None);
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = rafx_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
+    let sources = if rehydrate && jobs.len() > 1 {
+        stream_sources(&jobs)
+    } else {
+        Vec::new()
+    };
     if jobs.is_empty() {
         return false;
     }
@@ -3526,7 +3643,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut build_memory = Vec::new();
+    let reuse_scratch = rehydrate && crate::cardmem::over_local_budget();
     let mut scratch_len = 0u64;
+    let mut cursor = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
@@ -3644,8 +3763,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 Some((at, _)) => Ok(at),
                 None => {
-                    let at = scratch_len;
-                    scratch_len += need.max(1).next_multiple_of(256);
+                    let size = need.max(1).next_multiple_of(256);
+                    // BuildBatch inserts a UAV barrier before an overlapping
+                    // range is written again. A large build gets its full size.
+                    let at = scratch_offset(cursor, size, reuse_scratch);
+                    cursor = at + size;
+                    scratch_len = scratch_len.max(cursor);
                     Err(at)
                 }
             };
@@ -3841,6 +3964,30 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: an open list; the post-build buffer starts in common.
         unsafe { l4.ResourceBarrier(&before) };
     }
+    let mut sources_for: Vec<Option<u64>> = Vec::new();
+    if rehydrate {
+        let mut ranges = Vec::with_capacity(descs.len());
+        let mut recorded = vec![None; jobs.len()];
+        let mut reused = 0u64;
+        for ((desc, k, _), (_, _, size)) in descs.iter().zip(&build_memory) {
+            let triangles = jobs[*k].geometries.iter().map(|g| u64::from(triangles_of(g))).sum::<u64>();
+            let dest = desc.DestAccelerationStructureData;
+            let source = sources.get(*k).copied().flatten()
+                .and_then(|i| recorded[i])
+                .and_then(|i| clone_source(&ranges, i, dest, *size))
+                .filter(|_| triangles != 0 && desc.SourceAccelerationStructureData == 0);
+            if source.is_some() {
+                reused += triangles;
+            } else {
+                recorded[*k] = Some(ranges.len());
+            }
+            ranges.push((dest, *size));
+            sources_for.push(source);
+        }
+        if reused != 0 {
+            tracing::info!(reused, "RT streamed BLAS reuse");
+        }
+    }
     l.note_rt_write();
     l.used_pipeline_static("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -3855,12 +4002,29 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
-        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+        for (index, ((desc, k, slot), (at, scratch_size, result_size))) in descs.iter_mut().zip(build_memory).enumerate() {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            if batch.as_mut().is_some_and(|batch| {
+            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: post_gpu + 8 * u64::from(s),
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            });
+            let source = sources_for.get(index).copied().flatten();
+            if let Some(src) = source {
+                let dest = desc.DestAccelerationStructureData;
+                l4.ResourceBarrier(&[uav_barrier()]);
+                l4.CopyRaytracingAccelerationStructure(dest, src, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+                l4.ResourceBarrier(&[uav_barrier()]);
+                if let Some(info) = info {
+                    l4.EmitRaytracingAccelerationStructurePostbuildInfo(&info, &[dest]);
+                    l4.ResourceBarrier(&[uav_barrier()]);
+                }
+                batch = Some(BuildBatch::default());
+                continue;
+            }
+            let hazard = batch.as_mut().is_some_and(|batch| {
                 batch.push(
                     jobs[*k].top,
                     desc.DestAccelerationStructureData,
@@ -3868,13 +4032,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     desc.ScratchAccelerationStructureData,
                     scratch_size,
                 )
-            }) {
+            });
+            if hazard {
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         let mut after = vec![uav_barrier()];
@@ -3928,6 +4089,11 @@ impl InstanceBatch {
     }
 }
 
+fn scratch_offset(cursor: u64, size: u64, reuse: bool) -> u64 {
+    const WINDOW: u64 = 8 * 1024 * 1024;
+    if reuse && cursor.saturating_add(size) > WINDOW { 0 } else { cursor }
+}
+
 /// Builds at one level can overlap while both results and scratch are
 /// disjoint. Updates in this path read their own destination. A TLAS can
 /// read any mapped BLAS, so changing levels ends the batch.
@@ -3948,7 +4114,9 @@ impl BuildBatch {
         };
         let barrier = self.top.is_some_and(|old| old != top)
             || overlaps(&self.results, dest, dest_end)
-            || overlaps(&self.scratch, scratch, scratch_end);
+            || overlaps(&self.scratch, scratch, scratch_end)
+            || overlaps(&self.results, scratch, scratch_end)
+            || overlaps(&self.scratch, dest, dest_end);
         if barrier {
             self.results.clear();
             self.scratch.clear();
@@ -4010,6 +4178,20 @@ mod build_batch_tests {
         assert_eq!(instance_table(&mut cached, &second, |_| None), None);
         assert_eq!(instance_table(&mut cached, &first, |_| panic!("failed upload did not replace it")), Some([16, 32]));
         assert_eq!(instance_table(&mut cached, &second, |_| Some([48, 64])), Some([48, 64]));
+    }
+
+    #[test]
+    fn streamed_scratch_wraps_only_under_pressure_and_orders_reuse() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(super::scratch_offset(7 * MIB, MIB, true), 7 * MIB);
+        assert_eq!(super::scratch_offset(8 * MIB, MIB, false), 8 * MIB);
+        assert_eq!(super::scratch_offset(8 * MIB, MIB, true), 0);
+        assert_eq!(super::scratch_offset(MIB, 12 * MIB, true), 0);
+        let mut batch = BuildBatch::default();
+        assert!(!batch.push(false, 0x1000, 256, 16 * MIB, 8 * MIB));
+        assert!(batch.push(false, 0x2000, 256, 16 * MIB, MIB));
+        assert!(batch.push(false, 16 * MIB, 256, 32 * MIB, MIB));
+        assert!(batch.push(false, 0x3000, 256, 16 * MIB, MIB));
     }
 
     #[test]

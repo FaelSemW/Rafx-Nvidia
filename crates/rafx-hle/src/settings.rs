@@ -160,16 +160,28 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+/// Parses `RAFX_UPSCALER_SCALE` from either a numeric factor in `[0.33, 1.0]`
+/// or one of `s.choices` (for example `"quality"`, `"balanced"`, `"performance"`).
+fn parse_upscaler_scale(s: &Setting, text: &str) -> Option<f64> {
+    let t = text.trim();
+    t.parse::<f64>()
+        .ok()
+        .filter(|v| (0.33..=1.0).contains(v))
+        .or_else(|| {
+            let norm = t.replace(['_', '-'], " ");
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t) || c.text.eq_ignore_ascii_case(&norm))
+                .map(|c| c.value)
+        })
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => parse_upscaler_scale(s, &text),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -1216,5 +1228,19 @@ mod tests {
         *state() = None;
         rafx_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn upscaler_scale_env_accepts_choice_names_and_numbers() {
+        let def = SETTINGS
+            .iter()
+            .find(|setting| setting.target == Target::UpscalerScale)
+            .unwrap();
+        assert_eq!(parse_upscaler_scale(def, "quality"), Some(2.0 / 3.0));
+        assert_eq!(parse_upscaler_scale(def, "QUALITY"), Some(2.0 / 3.0));
+        assert_eq!(parse_upscaler_scale(def, "ultra_quality"), Some(0.77));
+        assert_eq!(parse_upscaler_scale(def, "0.65"), Some(0.65));
+        assert_eq!(parse_upscaler_scale(def, "1.20"), None);
+        assert_eq!(parse_upscaler_scale(def, "invalid"), None);
     }
 }

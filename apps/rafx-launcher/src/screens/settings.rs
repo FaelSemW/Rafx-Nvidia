@@ -6,10 +6,6 @@ use crate::app::{RafxApp, human_size};
 use crate::theme;
 
 pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
-    egui::ScrollArea::vertical().show(ui, |ui| show_content(app, ui));
-}
-
-fn show_content(app: &mut RafxApp, ui: &mut egui::Ui) {
     crate::screens::screen_title(ui, "Ajustes");
 
     ui.columns(2, |cols| {
@@ -17,10 +13,7 @@ fn show_content(app: &mut RafxApp, ui: &mut egui::Ui) {
             ui.set_min_height(150.0);
             theme::card_title(ui, "Onde tudo fica");
             let base = crate::settings::base_dir();
-            let path = base.display().to_string();
-            ui.label("Pasta do Rafx");
-            ui.add(egui::Label::new(RichText::new(&path).size(12.0)).truncate())
-                .on_hover_text(path);
+            theme::info_row(ui, "Pasta do Rafx", &base.display().to_string());
             theme::info_row(
                 ui,
                 "Cache de shaders",
@@ -28,8 +21,8 @@ fn show_content(app: &mut RafxApp, ui: &mut egui::Ui) {
             );
             theme::info_row(ui, "Configurações do launcher", "launcher.json");
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if theme::pill(ui, "Abrir pasta do Rafx", false).clicked() {
+            ui.horizontal(|ui| {
+                if theme::pill(ui, "Abrir pasta do diagnóstico", false).clicked() {
                     let _ = std::fs::create_dir_all(&base);
                     app.open_folder(&base);
                 }
@@ -64,6 +57,29 @@ fn show_content(app: &mut RafxApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
             ui.label(RichText::new(crate::settings::REPO_URL).size(10.5).color(theme::LAVENDER));
         });
+    });
+
+    ui.add_space(12.0);
+
+    theme::card(ui, |ui| {
+        theme::card_title(ui, "Contador de FPS");
+        let settings = &mut app.settings;
+        let mut changed = theme::toggle(ui, "Mostrar ao abrir o jogo", &mut settings.perf_visible).changed();
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui.add(egui::Slider::new(&mut settings.perf_scale, 75..=175)
+                .suffix("%").text("Tamanho")).changed();
+            egui::ComboBox::from_id_salt("perf_corner")
+                .selected_text(settings.perf_corner.label())
+                .show_ui(ui, |ui| {
+                    for corner in crate::settings::PerfCorner::ALL {
+                        changed |= ui.selectable_value(&mut settings.perf_corner, corner, corner.label()).changed();
+                    }
+                });
+        });
+        theme::info_row(ui, "F9", "FPS → diagnóstico → oculto. Os ajustes valem ao abrir o jogo.");
+        if changed {
+            settings.save();
+        }
     });
 
     ui.add_space(12.0);

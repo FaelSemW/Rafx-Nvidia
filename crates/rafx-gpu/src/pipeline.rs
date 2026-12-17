@@ -1070,6 +1070,14 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Guard keeping world-load pipeline retention active across `frame_render_phases_create`.
+pub use make::WorldLoadGuard;
+
+/// Marks the start of `frame_render_phases_create` until the returned guard is dropped.
+pub fn begin_world_load() -> WorldLoadGuard {
+    make::begin_world_load()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
