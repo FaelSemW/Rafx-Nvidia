@@ -4,7 +4,8 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use crate::app::{GameState, RafxApp};
-use crate::settings::{Console, InputKind};
+use crate::i18n::tr;
+use crate::settings::{Console, InputKind, Language};
 use crate::theme::{self, body};
 
 pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
@@ -54,16 +55,17 @@ fn seg_row<T: PartialEq + Copy>(
 fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
     use crate::settings::{FpsCap, Resolution, Upscaler, UpscalerScale};
 
+    let lang = app.settings.language;
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
-            theme::card_title(ui, "Iniciar");
+            theme::card_title(ui, tr(lang, "Iniciar", "Launch"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::pill(ui, "Series S + Stream 2500", false).clicked() {
                     app.settings.console = Console::SeriesS;
                     app.settings.start.series_s();
                     app.settings.save();
                 }
-                if theme::pill(ui, "Series X padrão", false).clicked() {
+                if theme::pill(ui, tr(lang, "Series X padrão", "Series X default"), false).clicked() {
                     app.settings.console = Console::SeriesX;
                     app.settings.start.series_x();
                     app.settings.save();
@@ -71,17 +73,17 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
             });
         });
         let budget = if app.settings.start.stream_budget == 0 {
-            "stream padrão".to_owned()
+            tr(lang, "stream padrão", "default stream").to_owned()
         } else {
             format!("stream {}", app.settings.start.stream_budget)
         };
         ui.label(
             RichText::new(format!(
                 "{} fps · {} · {} · {} · {}",
-                app.settings.start.fps.label(),
-                app.settings.start.resolution.label(),
-                app.settings.start.upscaler.label(),
-                app.settings.start.scale.label(),
+                app.settings.start.fps.label(lang),
+                app.settings.start.resolution.label(lang),
+                app.settings.start.upscaler.label(lang),
+                app.settings.start.scale.label(lang),
                 budget
             ))
             .size(10.0)
@@ -89,12 +91,13 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
         );
         ui.add_space(8.0);
         let mut changed = false;
+        let default_label = tr(lang, "Padrão", "Default");
         ui.columns(2, |cols| {
             changed |= seg_row(
                 &mut cols[0],
                 "FPS",
                 &[
-                    (FpsCap::Title, "Padrão"),
+                    (FpsCap::Title, default_label),
                     (FpsCap::Fps30, "30"),
                     (FpsCap::Fps40, "40"),
                     (FpsCap::Fps60, "60"),
@@ -103,9 +106,9 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
             );
             changed |= seg_row(
                 &mut cols[0],
-                "Resolução",
+                tr(lang, "Resolução", "Resolution"),
                 &[
-                    (Resolution::Title, "Padrão"),
+                    (Resolution::Title, default_label),
                     (Resolution::P720, "720p"),
                     (Resolution::P936, "936p"),
                     (Resolution::P1080, "1080p"),
@@ -118,8 +121,8 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
                 &mut cols[0],
                 "Upscaler",
                 &[
-                    (Upscaler::Title, "Padrão"),
-                    (Upscaler::Off, "Desligado"),
+                    (Upscaler::Title, default_label),
+                    (Upscaler::Off, tr(lang, "Desligado", "Off")),
                     (Upscaler::Dlss, "DLSS"),
                     (Upscaler::Fsr, "FSR"),
                     (Upscaler::Ditto, "DittoSR"),
@@ -128,13 +131,13 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
             );
             changed |= seg_row(
                 &mut cols[1],
-                "Escala do upscaler",
+                tr(lang, "Escala do upscaler", "Upscaler scale"),
                 &[
                     (UpscalerScale::Auto, "Auto"),
-                    (UpscalerScale::Native, "Nativo"),
-                    (UpscalerScale::Quality, "Qualidade"),
-                    (UpscalerScale::Balanced, "Equilibrado"),
-                    (UpscalerScale::Performance, "Desempenho"),
+                    (UpscalerScale::Native, tr(lang, "Nativo", "Native")),
+                    (UpscalerScale::Quality, tr(lang, "Qualidade", "Quality")),
+                    (UpscalerScale::Balanced, tr(lang, "Equilibrado", "Balanced")),
+                    (UpscalerScale::Performance, tr(lang, "Desempenho", "Performance")),
                     (UpscalerScale::Ultra, "Ultra"),
                 ],
                 &mut app.settings.start.scale,
@@ -142,13 +145,17 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
             let budgets: Vec<(u32, &str)> = crate::settings::STREAM_BUDGETS
                 .iter()
                 .copied()
-                .zip(["Padrão", "1500", "2000", "2500", "3000"])
+                .zip([default_label, "1500", "2000", "2500", "3000"])
                 .collect();
             changed |= seg_row(&mut cols[1], "Stream budget (MB)", &budgets, &mut app.settings.start.stream_budget);
             cols[1].label(
-                RichText::new("Menos MB = menos VRAM; 2500 é o recomendado para 8-12 GB.")
-                    .size(10.0)
-                    .color(theme::FAINT),
+                RichText::new(tr(
+                    lang,
+                    "Menos MB = menos VRAM; 2500 é o recomendado para 8-12 GB.",
+                    "Lower MB = less VRAM; 2500 is recommended for 8–12 GB.",
+                ))
+                .size(10.0)
+                .color(theme::FAINT),
             );
         });
         if changed {
@@ -158,6 +165,7 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
 }
 
 fn hero(app: &RafxApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     let height = 152.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let painter = ui.painter().clone();
@@ -190,14 +198,14 @@ fn hero(app: &RafxApp, ui: &mut egui::Ui) {
     painter.text(
         pos2(left, rect.top() + 34.0),
         Align2::LEFT_TOP,
-        "Bem-vindo ao Rafx",
+        tr(lang, "Bem-vindo ao Rafx", "Welcome to Rafx"),
         theme::display(30.0),
         theme::TEXT,
     );
     let status = match &app.game {
-        GameState::Found(_) => ("Jogo detectado", theme::MINT),
-        GameState::Searching => ("Procurando o jogo...", theme::GOLD),
-        GameState::None => ("Jogo não encontrado", theme::ROSE),
+        GameState::Found(_) => (tr(lang, "Jogo detectado", "Game detected"), theme::MINT),
+        GameState::Searching => (tr(lang, "Procurando o jogo...", "Searching for game..."), theme::GOLD),
+        GameState::None => (tr(lang, "Jogo não encontrado", "Game not found"), theme::ROSE),
     };
     let font = body(11.5);
     let galley = painter.layout_no_wrap(status.0.to_owned(), font, status.1);
@@ -211,36 +219,61 @@ fn hero(app: &RafxApp, ui: &mut egui::Ui) {
 }
 
 fn game_card(app: &mut RafxApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     theme::card(ui, |ui| {
         ui.set_min_height(150.0);
-        theme::card_title(ui, "Jogo");
+        theme::card_title(ui, tr(lang, "Jogo", "Game"));
         match &app.game {
             GameState::Found(path) => {
-                theme::status_dot(ui, theme::MINT, "game_scarlett_master.exe detectado");
+                theme::status_dot(
+                    ui,
+                    theme::MINT,
+                    tr(
+                        lang,
+                        "game_scarlett_master.exe detectado",
+                        "game_scarlett_master.exe detected",
+                    ),
+                );
                 let full = path.display().to_string();
                 let short = truncate_middle(&full, 46);
                 ui.label(RichText::new(short).monospace().size(11.0).color(theme::MUTED))
                     .on_hover_text(full);
             }
             GameState::Searching => {
-                theme::status_dot(ui, theme::GOLD, "Procurando nas unidades...");
-                ui.label(RichText::new("Aguarde, a busca roda em segundo plano.").size(11.0).color(theme::FAINT));
+                theme::status_dot(ui, theme::GOLD, tr(lang, "Procurando nas unidades...", "Searching drives..."));
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Aguarde, a busca roda em segundo plano.",
+                        "Please wait, scanning in the background.",
+                    ))
+                    .size(11.0)
+                    .color(theme::FAINT),
+                );
             }
             GameState::None => {
-                theme::status_dot(ui, theme::ROSE, "Não encontrado");
-                ui.label(RichText::new("Aponte a pasta do jogo para liberar o Rafx.").size(11.0).color(theme::FAINT));
+                theme::status_dot(ui, theme::ROSE, tr(lang, "Não encontrado", "Not found"));
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Aponte a pasta do jogo para liberar o Rafx.",
+                        "Select the game folder to enable Rafx.",
+                    ))
+                    .size(11.0)
+                    .color(theme::FAINT),
+                );
             }
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if theme::pill(ui, "Detectar", false).clicked() {
+            if theme::pill(ui, tr(lang, "Detectar", "Detect"), false).clicked() {
                 app.start_search();
             }
-            if theme::pill(ui, "Procurar...", false).clicked() {
+            if theme::pill(ui, tr(lang, "Procurar...", "Browse..."), false).clicked() {
                 app.pick_game();
             }
             if let Some(path) = app.game_path().cloned() {
-                if theme::pill(ui, "Abrir pasta", false).clicked() {
+                if theme::pill(ui, tr(lang, "Abrir pasta", "Open folder"), false).clicked() {
                     app.open_folder(&crate::settings::game_dir(&path));
                 }
             }
@@ -249,9 +282,10 @@ fn game_card(app: &mut RafxApp, ui: &mut egui::Ui) {
 }
 
 fn quick_card(app: &mut RafxApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     theme::card(ui, |ui| {
         ui.set_min_height(150.0);
-        theme::card_title(ui, "Como você joga");
+        theme::card_title(ui, tr(lang, "Como você joga", "How you play"));
         theme::section(ui, "Console");
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 8.0) / 2.0;
@@ -265,12 +299,12 @@ fn quick_card(app: &mut RafxApp, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(8.0);
-        theme::section(ui, "Entrada");
+        theme::section(ui, tr(lang, "Entrada", "Input"));
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 16.0) / 3.0;
             for (kind, label) in [
-                (InputKind::Controller, "Controle"),
-                (InputKind::Keyboard, "Teclado"),
+                (InputKind::Controller, tr(lang, "Controle", "Controller")),
+                (InputKind::Keyboard, tr(lang, "Teclado", "Keyboard")),
                 (InputKind::PlayStation, "PS5"),
             ] {
                 if theme::segment(ui, label, app.settings.input == kind, width).clicked() {
@@ -280,16 +314,20 @@ fn quick_card(app: &mut RafxApp, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(6.0);
-        ui.label(RichText::new(app.settings.input.label()).size(11.0).color(theme::FAINT));
+        ui.label(RichText::new(app.settings.input.label(lang)).size(11.0).color(theme::FAINT));
         let vram = app.system.vram_mb();
         if vram >= 1024 {
             let recommended = if vram <= 10 * 1024 { Console::SeriesS } else { Console::SeriesX };
+            let profile = match recommended {
+                Console::SeriesS => "Series S",
+                Console::SeriesX => "Series X",
+            };
+            let gb = vram as f64 / 1024.0;
             ui.label(
-                RichText::new(format!(
-                    "Com {:.0} GB de VRAM o recomendado é o perfil {}.",
-                    vram as f64 / 1024.0,
-                    match recommended { Console::SeriesS => "Series S", Console::SeriesX => "Series X" }
-                ))
+                RichText::new(match lang {
+                    Language::Pt => format!("Com {gb:.0} GB de VRAM o recomendado é o perfil {profile}."),
+                    Language::En => format!("With {gb:.0} GB of VRAM, the {profile} profile is recommended."),
+                })
                 .size(10.0)
                 .color(theme::FAINT),
             );
@@ -298,26 +336,53 @@ fn quick_card(app: &mut RafxApp, ui: &mut egui::Ui) {
 }
 
 fn pc_card(app: &mut RafxApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     theme::card(ui, |ui| {
         ui.set_min_height(150.0);
-        theme::card_title(ui, "Seu PC");
-        theme::info_row(ui, "Processador", &app.system.cpu);
-        theme::info_row(ui, "Núcleos", &format!("{} threads", app.system.threads));
-        theme::info_row(ui, "Memória RAM", &format!("{:.1} GB", app.system.ram_mb as f64 / 1024.0));
-        let gpu = app.system.gpu().map(|g| g.name.clone()).unwrap_or_else(|| "não detectada".to_owned());
-        theme::info_row(ui, "Placa de vídeo", &gpu);
+        theme::card_title(ui, tr(lang, "Seu PC", "Your PC"));
+        let cpu = if app.system.cpu.is_empty() {
+            tr(lang, "Processador desconhecido", "Unknown processor")
+        } else {
+            &app.system.cpu
+        };
+        theme::info_row(ui, tr(lang, "Processador", "Processor"), cpu);
+        theme::info_row(
+            ui,
+            tr(lang, "Núcleos", "Cores"),
+            &format!("{} threads", app.system.threads),
+        );
+        theme::info_row(
+            ui,
+            tr(lang, "Memória RAM", "RAM"),
+            &format!("{:.1} GB", app.system.ram_mb as f64 / 1024.0),
+        );
+        let gpu = app
+            .system
+            .gpu()
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| tr(lang, "não detectada", "not detected").to_owned());
+        theme::info_row(ui, tr(lang, "Placa de vídeo", "GPU"), &gpu);
         theme::info_row(ui, "VRAM", &format!("{:.1} GB", app.system.vram_mb() as f64 / 1024.0));
-        theme::info_row(ui, "Sistema", &app.system.os);
+        theme::info_row(ui, tr(lang, "Sistema", "OS"), &app.system.os);
     });
 }
 
 fn gpu_card(app: &mut RafxApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     theme::card(ui, |ui| {
         ui.set_min_height(150.0);
         ui.horizontal(|ui| {
-            theme::card_title(ui, "Placa de vídeo");
+            theme::card_title(ui, tr(lang, "Placa de vídeo", "Graphics Card"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                theme::chip(ui, &format!("{} detectada", app.system.vendor().label()), theme::MINT);
+                let vendor = app.system.vendor().label(lang);
+                theme::chip(
+                    ui,
+                    &match lang {
+                        Language::Pt => format!("{vendor} detectada"),
+                        Language::En => format!("{vendor} detected"),
+                    },
+                    theme::MINT,
+                );
             });
         });
         ui.add_space(8.0);
@@ -326,17 +391,22 @@ fn gpu_card(app: &mut RafxApp, ui: &mut egui::Ui) {
 }
 
 fn nvidia_body(app: &mut RafxApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     ui.label(
-        RichText::new("Shader heap do driver: evita o Device Lost (0x887A0005).")
-            .size(11.0)
-            .color(theme::FAINT),
+        RichText::new(tr(
+            lang,
+            "Shader heap do driver: evita o Device Lost (0x887A0005).",
+            "Driver shader heap: prevents Device Lost (0x887A0005).",
+        ))
+        .size(11.0)
+        .color(theme::FAINT),
     );
     let current = match app.heap_actual {
         Some(mb) => format!("{mb} MB"),
-        None if app.heap_rx.is_some() => "verificando...".to_owned(),
-        None => "indisponível".to_owned(),
+        None if app.heap_rx.is_some() => tr(lang, "verificando...", "checking...").to_owned(),
+        None => tr(lang, "indisponível", "unavailable").to_owned(),
     };
-    theme::info_row(ui, "Heap atual do driver", &current);
+    theme::info_row(ui, tr(lang, "Heap atual do driver", "Current driver heap"), &current);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if theme::pill(ui, "1024 MB", false).clicked() {
@@ -348,17 +418,36 @@ fn nvidia_body(app: &mut RafxApp, ui: &mut egui::Ui) {
     });
     ui.add_space(4.0);
     let recommended = if app.system.vram_mb() > 0 && app.system.vram_mb() <= 10 * 1024 { 1024 } else { 2048 };
-    ui.label(RichText::new(format!("Recomendado para a sua VRAM: {recommended} MB.")).size(10.5).color(theme::FAINT));
-    ui.label(RichText::new("Pede permissão de administrador.").size(10.5).color(theme::FAINT));
+    ui.label(
+        RichText::new(match lang {
+            Language::Pt => format!("Recomendado para a sua VRAM: {recommended} MB."),
+            Language::En => format!("Recommended for your VRAM: {recommended} MB."),
+        })
+        .size(10.5)
+        .color(theme::FAINT),
+    );
+    ui.label(
+        RichText::new(tr(
+            lang,
+            "Pede permissão de administrador.",
+            "Requires administrator permission.",
+        ))
+        .size(10.5)
+        .color(theme::FAINT),
+    );
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         theme::status_dot(
             ui,
             if crate::deps::fsr_present() { theme::MINT } else { theme::GOLD },
-            if crate::deps::fsr_present() { "FSR instalado" } else { "FSR não instalado" },
+            if crate::deps::fsr_present() {
+                tr(lang, "FSR instalado", "FSR installed")
+            } else {
+                tr(lang, "FSR não instalado", "FSR not installed")
+            },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if app.dep_rx.is_none() && theme::pill(ui, "Baixar FSR", false).clicked() {
+            if app.dep_rx.is_none() && theme::pill(ui, tr(lang, "Baixar FSR", "Download FSR"), false).clicked() {
                 app.download_fsr();
             }
         });
@@ -367,10 +456,14 @@ fn nvidia_body(app: &mut RafxApp, ui: &mut egui::Ui) {
         theme::status_dot(
             ui,
             if crate::deps::dlss_present() { theme::MINT } else { theme::GOLD },
-            if crate::deps::dlss_present() { "DLSS instalado" } else { "DLSS não instalado" },
+            if crate::deps::dlss_present() {
+                tr(lang, "DLSS instalado", "DLSS installed")
+            } else {
+                tr(lang, "DLSS não instalado", "DLSS not installed")
+            },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if app.dep_rx.is_none() && theme::pill(ui, "Baixar DLSS", false).clicked() {
+            if app.dep_rx.is_none() && theme::pill(ui, tr(lang, "Baixar DLSS", "Download DLSS"), false).clicked() {
                 app.download_dlss();
             }
         });

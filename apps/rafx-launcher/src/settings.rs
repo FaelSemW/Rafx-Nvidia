@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::tr;
+
 /// The console the title believes it runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Console {
@@ -30,10 +32,10 @@ pub enum InputKind {
 }
 
 impl InputKind {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            InputKind::Controller => "Controle Xbox",
-            InputKind::Keyboard => "Teclado e mouse",
+            InputKind::Controller => tr(lang, "Controle Xbox", "Xbox Controller"),
+            InputKind::Keyboard => tr(lang, "Teclado e mouse", "Keyboard & Mouse"),
             InputKind::PlayStation => "DualSense / PS5",
         }
     }
@@ -68,12 +70,12 @@ pub enum PerfCorner {
 impl PerfCorner {
     pub const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::TopLeft => "Superior esquerdo",
-            Self::TopRight => "Superior direito",
-            Self::BottomLeft => "Inferior esquerdo",
-            Self::BottomRight => "Inferior direito",
+            Self::TopLeft => tr(lang, "Superior esquerdo", "Top left"),
+            Self::TopRight => tr(lang, "Superior direito", "Top right"),
+            Self::BottomLeft => tr(lang, "Inferior esquerdo", "Bottom left"),
+            Self::BottomRight => tr(lang, "Inferior direito", "Bottom right"),
         }
     }
 
@@ -87,9 +89,19 @@ impl PerfCorner {
     }
 }
 
+/// Launcher UI language.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    Pt,
+    En,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Launcher UI language (`Pt` or `En`).
+    pub language: Language,
     /// The title executable last found or picked.
     pub game_exe: Option<PathBuf>,
     pub console: Console,
@@ -101,6 +113,10 @@ pub struct Settings {
     pub amd_guard: bool,
     /// The larger view heap (`RAFX_VIEW_HEAP=uncapped`), for testing.
     pub view_heap_uncapped: bool,
+    /// Grants offline XStore durable entitlement for Ultimate Edition Upgrade (`9PN4LLBR8RCH`).
+    pub ultimate_edition: bool,
+    /// Grants offline XStore durable entitlement for Vice City Pack (`9PLVSSH8849X`).
+    pub vice_city_pack: bool,
     /// Discord Rich Presence: whether it shows.
     pub discord: bool,
     pub perf_visible: bool,
@@ -118,6 +134,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            language: Language::default(),
             game_exe: None,
             console: Console::SeriesX,
             input: InputKind::Controller,
@@ -126,6 +143,8 @@ impl Default for Settings {
             amd_antilag: false,
             amd_guard: false,
             view_heap_uncapped: false,
+            ultimate_edition: false,
+            vice_city_pack: false,
             discord: true,
             perf_visible: true,
             perf_scale: 100,
@@ -183,9 +202,9 @@ pub enum FpsCap {
 }
 
 impl FpsCap {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            FpsCap::Title => "Padrão",
+            FpsCap::Title => tr(lang, "Padrão", "Default"),
             FpsCap::Fps30 => "30",
             FpsCap::Fps40 => "40",
             FpsCap::Fps60 => "60",
@@ -214,9 +233,9 @@ pub enum Resolution {
 }
 
 impl Resolution {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Resolution::Title => "Padrão",
+            Resolution::Title => tr(lang, "Padrão", "Default"),
             Resolution::P720 => "720p",
             Resolution::P936 => "936p",
             Resolution::P1080 => "1080p",
@@ -248,10 +267,10 @@ pub enum Upscaler {
 }
 
 impl Upscaler {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Upscaler::Title => "Padrão",
-            Upscaler::Off => "Desligado",
+            Upscaler::Title => tr(lang, "Padrão", "Default"),
+            Upscaler::Off => tr(lang, "Desligado", "Off"),
             Upscaler::Dlss => "DLSS",
             Upscaler::Fsr => "FSR",
             Upscaler::Ditto => "DittoSR",
@@ -281,13 +300,13 @@ pub enum UpscalerScale {
 }
 
 impl UpscalerScale {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
             UpscalerScale::Auto => "Auto",
-            UpscalerScale::Native => "Nativo",
-            UpscalerScale::Quality => "Qualidade",
-            UpscalerScale::Balanced => "Equilibrado",
-            UpscalerScale::Performance => "Desempenho",
+            UpscalerScale::Native => tr(lang, "Nativo", "Native"),
+            UpscalerScale::Quality => tr(lang, "Qualidade", "Quality"),
+            UpscalerScale::Balanced => tr(lang, "Equilibrado", "Balanced"),
+            UpscalerScale::Performance => tr(lang, "Desempenho", "Performance"),
             UpscalerScale::Ultra => "Ultra",
         }
     }
@@ -316,13 +335,13 @@ pub enum CompileThreads {
 }
 
 impl CompileThreads {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            CompileThreads::Auto => "Automático",
-            CompileThreads::Low => "Econômico",
-            CompileThreads::Medium => "Equilibrado",
-            CompileThreads::High => "Alto",
-            CompileThreads::Max => "Máximo",
+            CompileThreads::Auto => tr(lang, "Automático", "Auto"),
+            CompileThreads::Low => tr(lang, "Econômico", "Low"),
+            CompileThreads::Medium => tr(lang, "Equilibrado", "Balanced"),
+            CompileThreads::High => tr(lang, "Alto", "High"),
+            CompileThreads::Max => tr(lang, "Máximo", "Max"),
         }
     }
 
@@ -349,9 +368,9 @@ pub enum RecordThreads {
 }
 
 impl RecordThreads {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            RecordThreads::Auto => "Automático",
+            RecordThreads::Auto => tr(lang, "Automático", "Auto"),
             RecordThreads::Five => "5",
             RecordThreads::Six => "6",
             RecordThreads::Seven => "7",
@@ -409,4 +428,19 @@ impl Settings {
 /// The game folder: the exe's parent.
 pub fn game_dir(exe: &Path) -> PathBuf {
     exe.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Language, Settings};
+
+    #[test]
+    fn launcher_language_defaults_to_portuguese_and_roundtrips() {
+        let legacy: Settings = serde_json::from_str("{}").expect("legacy settings parse");
+        assert_eq!(legacy.language, Language::Pt);
+
+        let english: Settings =
+            serde_json::from_str(r#"{"language":"En"}"#).expect("english settings parse");
+        assert_eq!(english.language, Language::En);
+    }
 }

@@ -9,6 +9,7 @@ mod bundle;
 mod deps;
 mod discord;
 mod game;
+mod i18n;
 mod kuromi;
 mod runner;
 mod screens;

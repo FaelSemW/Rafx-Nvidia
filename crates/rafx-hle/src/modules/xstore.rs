@@ -148,15 +148,17 @@ extern "system" fn license_for_package_async(
 /// `9PN4LLBR8RCH`, the Ultimate Edition Upgrade). Not set: none, as before.
 /// Only durables named here get a valid licence; nothing is granted by
 /// pattern or to every id asked.
+fn parse_owned_ids(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn owned_ids() -> &'static [String] {
     static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OWNED.get_or_init(|| {
-        let ids: Vec<String> = std::env::var("RAFX_OWNED")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let ids = parse_owned_ids(&std::env::var("RAFX_OWNED").unwrap_or_default());
         tracing::info!(owned = ?ids, "store: add-ons the user owns (RAFX_OWNED)");
         ids
     })
@@ -438,3 +440,18 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::parse_owned_ids;
+
+    #[test]
+    fn owned_ids_parse_comma_separated_store_ids() {
+        assert!(parse_owned_ids("").is_empty());
+        assert_eq!(parse_owned_ids("9pn4llbr8rch"), vec!["9PN4LLBR8RCH"]);
+        assert_eq!(
+            parse_owned_ids(" 9pn4llbr8rch , 9plvssh8849x , "),
+            vec!["9PN4LLBR8RCH", "9PLVSSH8849X"]
+        );
+    }
+}

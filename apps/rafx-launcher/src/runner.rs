@@ -7,7 +7,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
-use crate::settings::{Settings, game_dir};
+use crate::i18n::tr;
+use crate::settings::{Language, Settings, game_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunKind {
@@ -16,10 +17,10 @@ pub enum RunKind {
 }
 
 impl RunKind {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
         match self {
-            RunKind::Play => "Jogo aberto",
-            RunKind::Precompile => "PrÃ©-compilando shaders",
+            RunKind::Play => tr(lang, "Jogo aberto", "Game running"),
+            RunKind::Precompile => tr(lang, "Pré-compilando shaders", "Precompiling shaders"),
         }
     }
 }
@@ -170,6 +171,9 @@ impl Runner {
         }
         if settings.view_heap_uncapped {
             command.env("RAFX_VIEW_HEAP", "uncapped");
+        }
+        if let Some(owned) = owned_env_value(settings) {
+            command.env("RAFX_OWNED", owned);
         }
         if amd {
             if settings.amd_antilag {
@@ -351,14 +355,14 @@ pub enum ProfileEvent {
 
 /// Asks for the NVIDIA shader heap in an elevated runtime. The request is
 /// waited on in a thread of its own: the UAC prompt must not hold the UI.
-pub fn nv_profile(heap_mb: u32, tx: std::sync::mpsc::Sender<ProfileEvent>) {
+pub fn nv_profile(heap_mb: u32, lang: Language, tx: std::sync::mpsc::Sender<ProfileEvent>) {
     std::thread::spawn(move || {
-        let _ = tx.send(elevate_nv_profile(heap_mb));
+        let _ = tx.send(elevate_nv_profile(heap_mb, lang));
     });
 }
 
 #[cfg(windows)]
-fn elevate_nv_profile(heap_mb: u32) -> ProfileEvent {
+fn elevate_nv_profile(heap_mb: u32, lang: Language) -> ProfileEvent {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -385,10 +389,15 @@ fn elevate_nv_profile(heap_mb: u32) -> ProfileEvent {
         if code == 0x8007_04C7 {
             return ProfileEvent::Cancelled;
         }
-        return ProfileEvent::Failed(format!("o pedido de administrador nÃ£o abriu (0x{code:08X})"));
+        return ProfileEvent::Failed(match lang {
+            Language::Pt => format!("o pedido de administrador não abriu (0x{code:08X})"),
+            Language::En => format!("administrator prompt failed to open (0x{code:08X})"),
+        });
     }
     if info.hProcess.is_invalid() {
-        return ProfileEvent::Failed("sem processo para acompanhar".to_owned());
+        return ProfileEvent::Failed(
+            tr(lang, "sem processo para acompanhar", "no process handle returned").to_owned(),
+        );
     }
     // SAFETY: a process handle this call owns until it is closed here.
     unsafe {
@@ -399,16 +408,37 @@ fn elevate_nv_profile(heap_mb: u32) -> ProfileEvent {
         if completed {
             ProfileEvent::Done(code)
         } else if wait == WAIT_TIMEOUT {
-            ProfileEvent::Failed("O driver demorou para responder. Reabra o launcher para consultar o valor.".to_owned())
+            ProfileEvent::Failed(
+                tr(
+                    lang,
+                    "O driver demorou para responder. Reabra o launcher para consultar o valor.",
+                    "Driver timed out. Reopen the launcher to check the value.",
+                )
+                .to_owned(),
+            )
         } else {
-            ProfileEvent::Failed("NÃ£o foi possÃ­vel confirmar a alteraÃ§Ã£o no driver NVIDIA.".to_owned())
+            ProfileEvent::Failed(
+                tr(
+                    lang,
+                    "Não foi possível confirmar a alteração no driver NVIDIA.",
+                    "Could not confirm the NVIDIA driver change.",
+                )
+                .to_owned(),
+            )
         }
     }
 }
 
 #[cfg(not(windows))]
-fn elevate_nv_profile(_heap_mb: u32) -> ProfileEvent {
-    ProfileEvent::Failed("O perfil NVIDIA sÃ³ existe no Windows.".to_owned())
+fn elevate_nv_profile(_heap_mb: u32, lang: Language) -> ProfileEvent {
+    ProfileEvent::Failed(
+        tr(
+            lang,
+            "O perfil NVIDIA só existe no Windows.",
+            "NVIDIA driver profile is Windows-only.",
+        )
+        .to_owned(),
+    )
 }
 
 /// Opens `RafxNvidiaBenchmark\logs\play-nvidia-fire-v5.log` for this run, with a dated header.
@@ -447,9 +477,38 @@ fn stamp_at(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// Microsoft Store durable ID for the Ultimate Edition Upgrade (`xstore::owned_ids`).
+const ULTIMATE_EDITION_ID: &str = "9PN4LLBR8RCH";
+/// Microsoft Store durable ID for the Vice City Pack (`xstore::owned_ids`).
+const VICE_CITY_PACK_ID: &str = "9PLVSSH8849X";
+
+/// Builds the comma-separated `RAFX_OWNED` env value for enabled store add-ons.
+fn owned_env_value(settings: &Settings) -> Option<String> {
+    let owned: Vec<&str> = [
+        (settings.ultimate_edition, ULTIMATE_EDITION_ID),
+        (settings.vice_city_pack, VICE_CITY_PACK_ID),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, id)| enabled.then_some(id))
+    .collect();
+    (!owned.is_empty()).then(|| owned.join(","))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::stamp_at;
+    use super::{Settings, ULTIMATE_EDITION_ID, VICE_CITY_PACK_ID, owned_env_value, stamp_at};
+
+    #[test]
+    fn owned_add_ons_set_rafx_owned_store_ids() {
+        let mut settings = Settings::default();
+        assert_eq!(owned_env_value(&settings), None);
+        settings.ultimate_edition = true;
+        assert_eq!(owned_env_value(&settings).as_deref(), Some(ULTIMATE_EDITION_ID));
+        settings.vice_city_pack = true;
+        assert_eq!(owned_env_value(&settings).as_deref(), Some("9PN4LLBR8RCH,9PLVSSH8849X"));
+        settings.ultimate_edition = false;
+        assert_eq!(owned_env_value(&settings).as_deref(), Some(VICE_CITY_PACK_ID));
+    }
 
     #[test]
     fn the_stamp_is_the_date_of_the_seconds() {

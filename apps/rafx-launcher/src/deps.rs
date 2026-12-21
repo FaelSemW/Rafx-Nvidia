@@ -9,6 +9,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 
+use crate::i18n::tr;
+use crate::settings::Language;
+
+/// Progress event sent by background dependency downloads.
+pub enum DepEvent {
+    Line(String),
+    Done { line: String, error: bool },
+}
+
 /// The SDK version the hashes below are of.
 const TAG: &str = "v2.4.0";
 
@@ -47,50 +56,93 @@ fn url(path: &str) -> String {
 
 /// Fetches the missing files (and AMD's licence) in a thread of its own,
 /// reporting each step on `tx`. Existing files with the right hash are kept.
-pub fn download_fsr(tx: Sender<String>) {
+pub fn download_fsr(lang: Language, tx: Sender<DepEvent>) {
     std::thread::spawn(move || {
         let dir = fsr_dir();
         if std::fs::create_dir_all(&dir).is_err() {
-            let _ = tx.send(format!("Não consegui criar {}", dir.display()));
+            let _ = tx.send(DepEvent::Done {
+                line: match lang {
+                    Language::Pt => format!("Não consegui criar {}", dir.display()),
+                    Language::En => format!("Could not create {}", dir.display()),
+                },
+                error: true,
+            });
             return;
         }
-        let _ = tx.send(format!("AMD FidelityFX SDK {TAG}, de github.com/GPUOpen-LibrariesAndSDKs"));
+        let _ = tx.send(DepEvent::Line(match lang {
+            Language::Pt => format!("AMD FidelityFX SDK {TAG}, de github.com/GPUOpen-LibrariesAndSDKs"),
+            Language::En => format!("AMD FidelityFX SDK {TAG}, from github.com/GPUOpen-LibrariesAndSDKs"),
+        }));
         for (name, wanted) in FILES {
             let to = dir.join(name);
             if sha256(&to).as_deref() == Some(wanted) {
-                let _ = tx.send(format!("{name}: já está lá"));
+                let _ = tx.send(DepEvent::Line(format!(
+                    "{name}: {}",
+                    tr(lang, "já está lá", "already present")
+                )));
                 continue;
             }
-            let _ = tx.send(format!("Baixando {name}..."));
+            let _ = tx.send(DepEvent::Line(match lang {
+                Language::Pt => format!("Baixando {name}..."),
+                Language::En => format!("Downloading {name}..."),
+            }));
             let part = dir.join(format!("{name}.part"));
-            match curl(&url(&format!("signedbin/{name}")), &part) {
+            match curl(&url(&format!("signedbin/{name}")), &part, lang) {
                 Ok(()) => {}
                 Err(e) => {
                     let _ = std::fs::remove_file(&part);
-                    let _ = tx.send(format!("Falhou: {e}"));
+                    let _ = tx.send(DepEvent::Done {
+                        line: format!("{}: {e}", tr(lang, "Falhou", "Failed")),
+                        error: true,
+                    });
                     return;
                 }
             }
             let got = sha256(&part).unwrap_or_default();
             if got != wanted {
                 let _ = std::fs::remove_file(&part);
-                let _ = tx.send(format!("{name}: o arquivo baixado não é o esperado (SHA-256 {got}); descartado"));
+                let _ = tx.send(DepEvent::Done {
+                    line: match lang {
+                        Language::Pt => format!(
+                            "{name}: o arquivo baixado não é o esperado (SHA-256 {got}); descartado"
+                        ),
+                        Language::En => format!(
+                            "{name}: downloaded file mismatch (SHA-256 {got}); discarded"
+                        ),
+                    },
+                    error: true,
+                });
                 return;
             }
             let _ = std::fs::rename(&part, &to);
             let size = std::fs::metadata(&to).map_or(0, |m| m.len());
-            let _ = tx.send(format!("{name}: {:.1} MB ok", size as f64 / 1_048_576.0));
+            let _ = tx.send(DepEvent::Line(format!(
+                "{name}: {:.1} MB ok",
+                size as f64 / 1_048_576.0
+            )));
         }
         let licence = dir.join("amd-fidelityfx-license.md");
-        if curl(&url("docs/license.md"), &licence).is_ok() {
-            let _ = tx.send(format!("Licença da AMD: {}", licence.display()));
+        if curl(&url("docs/license.md"), &licence, lang).is_ok() {
+            let _ = tx.send(DepEvent::Line(format!(
+                "{}: {}",
+                tr(lang, "Licença da AMD", "AMD license"),
+                licence.display()
+            )));
         }
-        let _ = tx.send("FSR pronto; é usado na próxima vez que o jogo abrir.".to_owned());
+        let _ = tx.send(DepEvent::Done {
+            line: tr(
+                lang,
+                "FSR pronto; é usado na próxima vez que o jogo abrir.",
+                "FSR ready; used the next time the game launches.",
+            )
+            .to_owned(),
+            error: false,
+        });
     });
 }
 
 /// `curl.exe`, silently, into `to`.
-fn curl(from: &str, to: &Path) -> Result<(), String> {
+fn curl(from: &str, to: &Path, lang: Language) -> Result<(), String> {
     let mut command = Command::new("curl.exe");
     command
         .args(["--location", "--fail", "--silent", "--show-error", "--output"])
@@ -104,8 +156,18 @@ fn curl(from: &str, to: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let status = command.status().map_err(|e| format!("curl.exe não abriu: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("curl.exe saiu com {status}")) }
+    let status = command.status().map_err(|e| match lang {
+        Language::Pt => format!("curl.exe não abriu: {e}"),
+        Language::En => format!("curl.exe failed to start: {e}"),
+    })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(match lang {
+            Language::Pt => format!("curl.exe saiu com {status}"),
+            Language::En => format!("curl.exe exited with {status}"),
+        })
+    }
 }
 
 /// The file's SHA-256, uppercase hex.
@@ -160,39 +222,72 @@ pub fn dlss_present() -> bool {
 
 /// Fetches the DLSS files from NVIDIA's own GitHub in a thread of its own,
 /// reporting each step on `tx`.
-pub fn download_dlss(tx: Sender<String>) {
+pub fn download_dlss(lang: Language, tx: Sender<DepEvent>) {
     std::thread::spawn(move || {
         let dir = dlss_dir();
         if std::fs::create_dir_all(&dir).is_err() {
-            let _ = tx.send(format!("Não consegui criar {}", dir.display()));
+            let _ = tx.send(DepEvent::Done {
+                line: match lang {
+                    Language::Pt => format!("Não consegui criar {}", dir.display()),
+                    Language::En => format!("Could not create {}", dir.display()),
+                },
+                error: true,
+            });
             return;
         }
-        let _ = tx.send(format!("NVIDIA Streamline {DLSS_TAG}, de github.com/NVIDIA-RTX/Streamline"));
+        let _ = tx.send(DepEvent::Line(match lang {
+            Language::Pt => format!("NVIDIA Streamline {DLSS_TAG}, de github.com/NVIDIA-RTX/Streamline"),
+            Language::En => format!("NVIDIA Streamline {DLSS_TAG}, from github.com/NVIDIA-RTX/Streamline"),
+        }));
         if DLSS_FILES.iter().all(|name| dir.join(name).is_file()) {
-            let _ = tx.send("DLSS já está lá".to_owned());
+            let _ = tx.send(DepEvent::Done {
+                line: tr(lang, "DLSS já está lá.", "DLSS is already present.").to_owned(),
+                error: false,
+            });
             return;
         }
         let zip = std::env::temp_dir().join("rafx-streamline.zip");
-        let _ = tx.send("Baixando o pacote da NVIDIA (pode demorar)...".to_owned());
-        if let Err(e) = curl(DLSS_URL, &zip) {
-            let _ = tx.send(format!("Falhou: {e}"));
+        let _ = tx.send(DepEvent::Line(
+            tr(
+                lang,
+                "Baixando o pacote da NVIDIA (pode demorar)...",
+                "Downloading NVIDIA package (this may take a while)...",
+            )
+            .to_owned(),
+        ));
+        if let Err(e) = curl(DLSS_URL, &zip, lang) {
+            let _ = tx.send(DepEvent::Done {
+                line: format!("{}: {e}", tr(lang, "Falhou", "Failed")),
+                error: true,
+            });
             return;
         }
-        let result = extract_dlss(&zip, &dir, &tx);
+        let result = extract_dlss(&zip, &dir, lang, &tx);
         let _ = std::fs::remove_file(&zip);
         match result {
             Ok(()) => {
-                let _ = tx.send("DLSS pronto; é usado na próxima vez que o jogo abrir.".to_owned());
+                let _ = tx.send(DepEvent::Done {
+                    line: tr(
+                        lang,
+                        "DLSS pronto; é usado na próxima vez que o jogo abrir.",
+                        "DLSS ready; used the next time the game launches.",
+                    )
+                    .to_owned(),
+                    error: false,
+                });
             }
             Err(e) => {
-                let _ = tx.send(format!("Falhou: {e}"));
+                let _ = tx.send(DepEvent::Done {
+                    line: format!("{}: {e}", tr(lang, "Falhou", "Failed")),
+                    error: true,
+                });
             }
         }
     });
 }
 
 /// Takes the eight DLLs out of the Streamline zip, the 64-bit x64 ones only.
-fn extract_dlss(zip: &Path, dir: &Path, tx: &Sender<String>) -> Result<(), String> {
+fn extract_dlss(zip: &Path, dir: &Path, lang: Language, tx: &Sender<DepEvent>) -> Result<(), String> {
     let file = std::fs::File::open(zip).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut got = 0;
@@ -212,10 +307,15 @@ fn extract_dlss(zip: &Path, dir: &Path, tx: &Sender<String>) -> Result<(), Strin
         let mut out = std::fs::File::create(&to).map_err(|e| e.to_string())?;
         std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
         got += 1;
-        let _ = tx.send(format!("{name}: {:.1} MB ok", std::fs::metadata(&to).map_or(0, |m| m.len()) as f64 / 1_048_576.0));
+        let _ = tx.send(DepEvent::Line(format!(
+            "{name}: {:.1} MB ok",
+            std::fs::metadata(&to).map_or(0, |m| m.len()) as f64 / 1_048_576.0
+        )));
     }
     if got == 0 || !model_present(dir) {
-        return Err("nvngx_dlss.dll ausente no pacote".to_owned());
+        return Err(
+            tr(lang, "nvngx_dlss.dll ausente no pacote", "nvngx_dlss.dll missing from package").to_owned(),
+        );
     }
     Ok(())
 }

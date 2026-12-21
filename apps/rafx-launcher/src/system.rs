@@ -32,12 +32,12 @@ impl Vendor {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: crate::settings::Language) -> &'static str {
         match self {
             Vendor::Nvidia => "NVIDIA",
             Vendor::Amd => "AMD",
             Vendor::Intel => "Intel",
-            Vendor::Other => "Outra",
+            Vendor::Other => crate::i18n::tr(lang, "Outra", "Other"),
         }
     }
 }
@@ -82,7 +82,7 @@ fn cpu_name() -> String {
         .open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
         .and_then(|key| key.get_value::<String, _>("ProcessorNameString"))
         .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "Processador desconhecido".to_owned())
+        .unwrap_or_default()
 }
 
 fn os_name() -> String {

@@ -7,14 +7,16 @@ pub mod shaders;
 use eframe::egui::{self, Align, Layout, RichText, Sense, vec2};
 
 use crate::app::RafxApp;
+use crate::i18n::tr;
 use crate::theme;
 
 /// The bar under every screen: what is running on the left, what can be
 /// started on the right.
 pub fn bottom_bar(app: &mut RafxApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     ui.horizontal_centered(|ui| {
         if let Some(runner) = &app.runner {
-            ui.label(RichText::new(runner.kind.label()).size(12.5).color(theme::LAVENDER));
+            ui.label(RichText::new(runner.kind.label(lang)).size(12.5).color(theme::LAVENDER));
             let (rect, _) = ui.allocate_exact_size(vec2(150.0, 6.0), Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(rect, 3.0, theme::alpha(theme::BORDER, 160));
@@ -26,19 +28,19 @@ pub fn bottom_bar(app: &mut RafxApp, ui: &mut egui::Ui) {
                     .color(theme::MUTED),
             );
         } else {
-            ui.label(RichText::new("Pronto.").size(12.5).color(theme::MUTED));
+            ui.label(RichText::new(tr(lang, "Pronto.", "Ready.")).size(12.5).color(theme::MUTED));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if app.runner.is_some() {
-                if theme::pill_sized(ui, "Cancelar", false, Some(120.0)).clicked() {
+                if theme::pill_sized(ui, tr(lang, "Cancelar", "Cancel"), false, Some(120.0)).clicked() {
                     app.cancel_run();
                 }
             } else {
                 let found = app.game_path().is_some() && app.system.gpus.iter().any(|gpu| crate::system::Vendor::from_name(&gpu.name) == crate::system::Vendor::Nvidia);
-                if theme::pill_state(ui, "Iniciar NVIDIA", true, Some(140.0), found).clicked() {
+                if theme::pill_state(ui, tr(lang, "Iniciar NVIDIA", "Launch NVIDIA"), true, Some(140.0), found).clicked() {
                     app.start_play();
                 }
-                if theme::pill_state(ui, "Pré-compilar shaders", false, Some(190.0), found).clicked() {
+                if theme::pill_state(ui, tr(lang, "Pré-compilar shaders", "Precompile shaders"), false, Some(190.0), found).clicked() {
                     app.start_precompile();
                 }
             }

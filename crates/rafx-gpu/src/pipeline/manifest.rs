@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 26] = [
+const RUNTIME_ONLY: [&str; 27] = [
     "RAFX_PRELOAD",
     "RAFX_KEEP_GRAPHICS_PIPELINES",
     "RAFX_KEEP_DRAWN_PIPELINES",
@@ -79,6 +79,7 @@ const RUNTIME_ONLY: [&str; 26] = [
     "RAFX_VSYNC",
     "RAFX_TEARING",
     "RAFX_MOUSE_RAW_THREAD",
+    "RAFX_OWNED",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["RAFX_PRELOAD_", "RAFX_LOG_"];
@@ -629,7 +630,7 @@ mod tests {
             "RAFX_KEEP_WORLD_LOAD", "RAFX_QUAD_PREWARM", "RAFX_QUAD_VARIANT_WAIT", "RAFX_PIPELINE_BLOBS_MEMORY_MB",
             "RAFX_PIPELINE_WAIT_MS", "RAFX_PIPELINE_HOLD_PRIORITY", "RAFX_WORKER_STACK_MB", "RAFX_LOG",
             "RAFX_LOG_FILE", "RAFX_CARD_TIMES", "RAFX_WARM_MANIFEST", "RAFX_HIDE_PIPELINE_BANNER",
-            "RAFX_GAME_LANGUAGE", "RAFX_WEATHER_FIX", "RAFX_VSYNC", "RAFX_TEARING", "rafx_log", "PATH", "RAFXX",
+            "RAFX_GAME_LANGUAGE", "RAFX_WEATHER_FIX", "RAFX_VSYNC", "RAFX_TEARING", "RAFX_OWNED", "rafx_log", "PATH", "RAFXX",
             "RAFX_SHADER_REPLACE", "VKD3D_CONFIG", "RAFX_PRELOADX", "Rafx_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
