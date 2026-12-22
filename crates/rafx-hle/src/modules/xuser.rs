@@ -219,18 +219,26 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url_str = text(url).unwrap_or_default();
+    let method_str = text(method).unwrap_or_default();
+    if crate::achievements::is_update(&method_str, &url_str)
+        && !body.is_null()
+        && (1..=crate::achievements::MOST_BODY).contains(&body_size)
+    {
+        // SAFETY: title supplies `body_size` readable bytes for this call.
+        crate::achievements::record_http_update(unsafe {
+            std::slice::from_raw_parts(body.cast::<u8>(), body_size)
+        });
+    }
+    tracing::debug!(url = url_str, "token and signature: offline");
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

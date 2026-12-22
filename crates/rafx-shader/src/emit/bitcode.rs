@@ -306,6 +306,8 @@ pub(crate) struct Module {
     allow_fmad_contract: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
+    /// True only for pixel-stage shaders so pixel-local passes stay scoped.
+    pub(crate) pixel_stage: bool,
 }
 
 impl Module {

@@ -1352,7 +1352,7 @@ fn progress() {
             }
             if !hide_banner && (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
                 shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
+                crate::overlay::show_top_progress(made, of);
             }
         }
     });
@@ -1360,30 +1360,6 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
         AVAILABLE.notify_all();
-    }
-}
-
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
-                ],
-            },
-            Row {
-                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-                spans: Vec::new(),
-            },
-        ],
     }
 }
 

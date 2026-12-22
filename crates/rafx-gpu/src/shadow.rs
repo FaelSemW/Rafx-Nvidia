@@ -5306,7 +5306,7 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (w_start, w_len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -5317,7 +5317,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // structure builder's stages reached page 0x10000) and asks for the page's start
     // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
     // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
-    if start < NULL_PAGE {
+    if w_start < NULL_PAGE {
         drop(map);
         #[cfg(feature = "diagnostics")]
         say_null_ask(address, end - address, std::panic::Location::caller());
@@ -5333,6 +5333,38 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    if let Some(shadow) = map.get(&(w_start, w_len)) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
+    if let Some((_, shadow)) = map
+        .range((w_start.saturating_sub(WINDOW), 0)..=(address, u64::MAX))
+        .rfind(|&(&(s, l), _)| s <= address && end <= s + l)
+    {
+        note(shadow);
+        return Some(shadow.clone());
+    }
+    // Prevent 4 MiB grid rounding from crossing into neighboring `Taken` buffers
+    // (`crate::wcheap`) or existing `LOOSE` windows when `[address, end)` is clean.
+    let (clamped_lo, clamped_hi) = crate::regions::clamp_window_around_taken(
+        address as usize,
+        end as usize,
+        w_start as usize,
+        (w_start + w_len) as usize,
+    );
+    let (mut start, mut win_end) = (clamped_lo as u64, clamped_hi as u64);
+    for &(es, el) in map
+        .range((w_start.saturating_sub(WINDOW), 0)..(win_end, 0))
+        .map(|(k, _)| k)
+    {
+        let ee = es + el;
+        if ee <= address {
+            start = start.max(ee);
+        } else if es >= end {
+            win_end = win_end.min(es);
+        }
+    }
+    let len = win_end - start;
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());

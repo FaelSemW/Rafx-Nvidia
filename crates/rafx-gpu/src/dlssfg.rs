@@ -450,8 +450,9 @@ fn available_dlss() -> Result<u32, String> {
     if crate::streamline::mfg_unlocker_loaded() {
         return Ok(MOST_GENERATED);
     }
-    // One until Streamline says more ([`DLSS_MOST`]).
-    Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
+    // `slDLSSGGetState` must only be called on the present thread; before the first
+    // DLSS-G present updates `DLSS_MOST`, report 1 (same conservative baseline).
+    Ok(DLSS_MOST.load(Relaxed).clamp(1, MOST_GENERATED))
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -1091,7 +1092,7 @@ impl Presenting {
                     }
                 }
                 if crate::overlay::shown() {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);

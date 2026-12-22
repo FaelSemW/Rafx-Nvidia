@@ -62,6 +62,8 @@
 *.cso
 *.spv
 *.wav
+# Embedded achievement notification sound asset compiled into rafx-gpu.
+!/crates/rafx-gpu/src/overlay/assets/xbox_chime.wav
 *.xma
 *.ogg
 *.opus

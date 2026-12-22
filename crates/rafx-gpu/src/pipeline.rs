@@ -1075,6 +1075,11 @@ pub(crate) fn bulk_building() -> bool {
     make::bulk_building()
 }
 
+/// Pending and actively compiling pipeline counts (`make::waiting`, `make::making_now`).
+pub(crate) fn compile_counts() -> (u64, u64) {
+    (make::waiting(), make::making_now())
+}
+
 /// Guard keeping world-load pipeline retention active across `frame_render_phases_create`.
 pub use make::WorldLoadGuard;
 

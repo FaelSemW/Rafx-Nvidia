@@ -332,6 +332,48 @@ impl OwnedFast {
     }
 }
 
+/// Clamps `[window_start, window_end)` around adjacent `Owner::Taken` intervals
+/// while leaving it untouched when `[ask_start, ask_end)` itself overlaps `Taken`.
+fn clamp_window_from_regions(
+    ask_start: usize,
+    ask_end: usize,
+    window_start: usize,
+    window_end: usize,
+    regions: impl IntoIterator<Item = (usize, usize, Owner)>,
+) -> (usize, usize) {
+    if ask_end <= ask_start || window_end <= window_start {
+        return (window_start, window_end);
+    }
+    let mut lo = window_start;
+    let mut hi = window_end;
+    for (r_start, r_end, owner) in regions {
+        if owner != Owner::Taken {
+            continue;
+        }
+        if r_start < ask_end && ask_start < r_end {
+            return (window_start, window_end);
+        }
+        if r_end <= ask_start {
+            lo = lo.max(r_end);
+        } else if r_start >= ask_end {
+            hi = hi.min(r_start);
+        }
+    }
+    (lo, hi)
+}
+
+/// Clamps a candidate loose-copy window `[window_start, window_end)` that contains
+/// `[ask_start, ask_end)` so it does not cross into neighboring `Owner::Taken`
+/// allocations (`crate::wcheap`) when the ask itself does not touch them.
+pub(crate) fn clamp_window_around_taken(
+    ask_start: usize,
+    ask_end: usize,
+    window_start: usize,
+    window_end: usize,
+) -> (usize, usize) {
+    OWNED.clamp_window_around_taken(ask_start, ask_end, window_start, window_end)
+}
+
 struct OwnedIndex {
     table: RwLock<OwnedTable>,
     fast: OwnedFast,
@@ -403,6 +445,31 @@ impl OwnedIndex {
             }
         }
         meeting(&self.read().map, at, end).any(|r| r.2 == Owner::Taken)
+    }
+
+    #[inline]
+    fn clamp_window_around_taken(
+        &self,
+        ask_start: usize,
+        ask_end: usize,
+        window_start: usize,
+        window_end: usize,
+    ) -> (usize, usize) {
+        if ask_end <= ask_start || window_end <= window_start {
+            return (window_start, window_end);
+        }
+        if let Some(snap) = self.fast.snapshot()
+            && (snap.taken_count == 0 || !(snap.taken_min < window_end && window_start < snap.taken_max))
+        {
+            return (window_start, window_end);
+        }
+        clamp_window_from_regions(
+            ask_start,
+            ask_end,
+            window_start,
+            window_end,
+            meeting(&self.read().map, window_start, window_end),
+        )
     }
 
     #[inline]
@@ -2305,5 +2372,29 @@ mod tests {
                 old_dt.as_secs_f64() / new_dt.as_secs_f64(),
             );
         }
+    }
+
+    #[test]
+    fn clamp_window_excludes_adjacent_taken_regions_but_keeps_overlapping_asks() {
+        let taken = [
+            (0x1008_0000, 0x1010_0000, Owner::Taken),
+            (0x1028_0000, 0x1030_0000, Owner::Taken),
+            (0x1014_0000, 0x1016_0000, Owner::Pool),
+        ];
+        assert_eq!(
+            clamp_window_from_regions(0x1018_0000, 0x1018_1000, 0x1000_0000, 0x1040_0000, taken),
+            (0x1010_0000, 0x1028_0000),
+        );
+        // If the ask itself overlaps a Taken buffer, leave window untouched so it is reported.
+        assert_eq!(
+            clamp_window_from_regions(0x100f_f000, 0x1010_1000, 0x1000_0000, 0x1040_0000, taken),
+            (0x1000_0000, 0x1040_0000),
+        );
+
+        let idx = OwnedIndex::new();
+        assert_eq!(
+            idx.clamp_window_around_taken(0x2018_0000, 0x2018_1000, 0x2000_0000, 0x2040_0000),
+            (0x2000_0000, 0x2040_0000),
+        );
     }
 }

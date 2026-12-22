@@ -3,9 +3,8 @@
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 
 use crate::app::{CompileState, GameState, RafxApp, human_size};
-use crate::i18n::tr;
+use crate::i18n::{tf, tr};
 use crate::runner::RunKind;
-use crate::settings::Language;
 use crate::theme;
 
 pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
@@ -26,10 +25,11 @@ pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
         CompileState::Running => match progress {
             Some(p) => (
                 p.fraction(),
-                match lang {
-                    Language::Pt => format!("{} feitos · {} na fila", p.made, p.pending),
-                    Language::En => format!("{} built · {} queued", p.made, p.pending),
-                },
+                tf(
+                    lang,
+                    "{0} built · {1} queued",
+                    &[&p.made.to_string(), &p.pending.to_string()],
+                ),
                 theme::LAVENDER,
             ),
             None => (0.0, tr(lang, "iniciando...", "starting...").to_owned(), theme::LAVENDER),

@@ -141,16 +141,19 @@ fn asked_for() -> u64 {
     u64::from(asked_scale().to_bits()) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
+static ASKED_SCALE_SET: AtomicBool = AtomicBool::new(false);
+
 /// The scale asked for, as the console can take it: the title asserts
 /// (`+0x2219650`) on a Series S rendering at the output's size (Native /
 /// DLAA), so there a native scale is answered as Quality (0.667).
 fn asked_scale() -> f32 {
-    // The launcher profile is fixed even before the first title settings reset.
-    static QUALITY: OnceLock<bool> = OnceLock::new();
-    if *QUALITY.get_or_init(|| {
-        std::env::var("RAFX_UPSCALER_SCALE").as_deref() == Ok("quality")
-            && std::env::var("RAFX_UPSCALER").as_deref() == Ok("dlss")
-    }) {
+    // Seed early startup sampler queries before settings initialize if
+    // `RAFX_UPSCALER=dlss` and `RAFX_UPSCALER_SCALE=quality`, without locking out
+    // subsequent `ask_scale()` / live F10 switches.
+    if !ASKED_SCALE_SET.load(Relaxed)
+        && std::env::var("RAFX_UPSCALER_SCALE").as_deref() == Ok("quality")
+        && std::env::var("RAFX_UPSCALER").as_deref() == Ok("dlss")
+    {
         return 2.0 / 3.0;
     }
     let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
@@ -189,6 +192,7 @@ pub fn missing(upscaler: u32, why: &str) {
 /// reset.
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    ASKED_SCALE_SET.store(true, Relaxed);
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and

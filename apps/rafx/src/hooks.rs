@@ -2735,6 +2735,111 @@ pub fn population(blake3_hex: &str, base: usize) {
     rafx_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
+static ORIG_ACH_RECORD: AtomicUsize = AtomicUsize::new(0);
+static ORIG_ACH_SYNC: AtomicUsize = AtomicUsize::new(0);
+static ACH_TABLE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct TitleAchievementSlot {
+    _vtable: usize,
+    joaat: u32,
+    idx: u32,
+    xbox_id: u32,
+    percent_complete: u32,
+    cur_steps: u32,
+    target_steps: u32,
+    unlocked: u8,
+}
+
+const _: () = assert!(size_of::<TitleAchievementSlot>() == 0x28);
+
+extern "system" fn ach_sync_profile_hook(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let table = ACH_TABLE_BASE.load(Ordering::Acquire);
+    if table != 0 {
+        // SAFETY: `table` points to the verified 55-entry `.data` `CAchievement` array.
+        unsafe { rafx_hle::achievements::hydrate_table(table) };
+    }
+    type Original = extern "system" fn(u64, u64, u64, u64) -> u64;
+    // SAFETY: saved detour trampoline matching the original function ABI.
+    let original: Original = unsafe { std::mem::transmute(ORIG_ACH_SYNC.load(Ordering::Acquire)) };
+    original(a, b, c, d)
+}
+
+extern "system" fn ach_record_progress_hook(idx: u32, slot: *mut TitleAchievementSlot, source: u32) {
+    let table = ACH_TABLE_BASE.load(Ordering::Acquire);
+    if table != 0 {
+        // SAFETY: `table` points to the verified 55-entry `.data` `CAchievement` array.
+        unsafe { rafx_hle::achievements::hydrate_table(table) };
+    }
+
+    type Original = extern "system" fn(u32, *mut TitleAchievementSlot, u32);
+    // SAFETY: saved detour trampoline with `(u32, *mut TitleAchievementSlot, u32)` signature.
+    let original: Original = unsafe { std::mem::transmute(ORIG_ACH_RECORD.load(Ordering::Acquire)) };
+    original(idx, slot, source);
+
+    if table == 0 || slot.is_null() {
+        return;
+    }
+    let expected = table + (idx as usize) * size_of::<TitleAchievementSlot>();
+    if idx as usize >= rafx_game::achievements::ALL.len() || (slot as usize) != expected {
+        return;
+    }
+    // SAFETY: validated `slot` points directly into entry `idx` of the `.data` `CAchievement` array.
+    let (joaat, xbox_id, percent, cur_steps, target_steps, unlocked) = unsafe {
+        let s = &mut *slot;
+        if s.percent_complete >= 100 && (s.unlocked & 1) == 0 {
+            s.unlocked |= 1;
+        }
+        (
+            s.joaat,
+            s.xbox_id,
+            s.percent_complete,
+            s.cur_steps,
+            s.target_steps,
+            (s.unlocked & 1) != 0,
+        )
+    };
+    rafx_hle::achievements::record_slot_update(
+        idx,
+        xbox_id,
+        joaat,
+        percent,
+        cur_steps,
+        target_steps,
+        unlocked,
+    );
+}
+
+/// Detours the title's local `CAchievement` progress recorder and profile sync
+/// so every offline achievement step/unlock persists cleanly and triggers Xbox popups.
+pub fn achievements(blake3_hex: &str, base: usize) {
+    let Some(a) = rafx_game::hooks::hooks(blake3_hex).and_then(|h| h.achievements) else {
+        tracing::debug!("hook: none for this build (achievements)");
+        return;
+    };
+    ACH_TABLE_BASE.store(base + a.table_rva, Ordering::Release);
+    for (name, f, hook, orig) in [
+        (
+            "ach_record_progress",
+            &a.record_progress,
+            ach_record_progress_hook as *const () as usize,
+            &ORIG_ACH_RECORD,
+        ),
+        (
+            "ach_sync_loaded_profile",
+            &a.sync_profile,
+            ach_sync_profile_hook as *const () as usize,
+            &ORIG_ACH_SYNC,
+        ),
+    ] {
+        // SAFETY: verified exact build prologues before title threads start.
+        match unsafe { rafx_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, orig) } {
+            Ok(()) => tracing::info!("hook: {name} at title+{:#x} (achievements)", f.rva),
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva),
+        }
+    }
+}
+
 #[cfg(test)]
 mod backbuffer_budget_tests {
     use super::{backbuffer_budget_for, budget_now};

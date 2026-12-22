@@ -7,7 +7,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
-use crate::i18n::tr;
+use crate::i18n::{tf, tr};
 use crate::settings::{Language, Settings, game_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,9 @@ impl Runner {
         if let Some(dir) = crate::deps::dlss_model_dir() {
             command.env("RAFX_DLSS_PATH", dir);
         }
+        if let Some(dir) = crate::deps::streamline_dir() {
+            command.env("RAFX_STREAMLINE_DIR", dir);
+        }
         command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
         #[cfg(windows)]
         {
@@ -126,9 +129,12 @@ impl Runner {
         })
     }
 
-    /// Opens the title with the chosen console and input.
-    pub fn play(game: &Path, settings: &Settings, amd: bool) -> std::io::Result<Runner> {
+    /// Builds the `rafx.exe run` command and environment variables from launcher settings.
+    pub(crate) fn build_play_command(game: &Path, settings: &Settings) -> Command {
         let mut command = Command::new(rafx_exe());
+        let data_dir = crate::settings::base_dir().join("data");
+        let cache_dir = crate::settings::base_dir().join("cache");
+        let bindings = crate::settings::bindings_ini_path();
         command
             .arg("run")
             .arg(game)
@@ -136,27 +142,111 @@ impl Runner {
             .arg("--console")
             .arg(settings.console.flag())
             .env("RAFX_GAME_DIR", game_dir(game))
-            .env("RAFX_DATA_DIR", crate::settings::base_dir().join("data"))
-            .env("RAFX_CACHE_DIR", crate::settings::base_dir().join("cache"))
+            .env("RAFX_DATA_DIR", &data_dir)
+            .env("RAFX_CACHE_DIR", &cache_dir)
+            .env("RAFX_MNK_BINDINGS", &bindings)
             .env("RAFX_MNK", settings.input.controls())
-            .env("RAFX_PROMPTS", settings.input.prompts())
-            .env("RAFX_DUALSENSE", if settings.input == crate::settings::InputKind::PlayStation { "1" } else { "0" })
-            .env("RAFX_DS_SDL", "0")
+            .env(
+                "RAFX_DUALSENSE",
+                if settings.input.dualsense_on(settings.dualsense_mode) { "1" } else { "0" },
+            )
+            .env(
+                "RAFX_DS_SDL",
+                if settings.dualsense_mode == crate::settings::DualSenseMode::Sdl { "1" } else { "0" },
+            )
+            .env("RAFX_DS_TRIGGERS", if settings.ds_triggers { "1" } else { "0" })
+            .env("RAFX_DS_TRIGGER_STRENGTH", settings.ds_trigger_strength.env_value())
+            .env("RAFX_DS_HAPTICS", if settings.ds_haptics { "1" } else { "0" })
+            .env("RAFX_HAPTICS_GAIN_DB", settings.haptics_gain_db.to_string())
+            .env("RAFX_DS_LIGHTBAR", settings.ds_lightbar.env_value())
+            .env("RAFX_DS_TOUCHPAD", settings.ds_touchpad.env_value())
             .env("RAFX_HIDE_PIPELINE_BANNER", "1")
-            .env("RAFX_OVERLAY_THEME", "bg=0d0815;bg-elevated=1a1127;surface=211732;surface-hover=2a1d40;border=2e2144;border-strong=3a2953;fg=f5effb;fg-muted=a593bc;fg-subtle=6f6087;accent=f4a3c8;ok=93e6c2;warn=f3c874;danger=f4829c")
-            .env("RAFX_DISPLAY_MODE", "borderless");
+            .env(
+                "RAFX_OVERLAY_THEME",
+                format!(
+                    "bg=0d0815;bg-elevated=1a1127;surface=211732;surface-hover=2a1d40;border=2e2144;border-strong=3a2953;fg=f5effb;fg-muted=a593bc;fg-subtle=6f6087;accent={};ok=93e6c2;warn=f3c874;danger=f4829c",
+                    match settings.accent_tint {
+                        crate::settings::AccentTint::Pink => "f4a3c8",
+                        crate::settings::AccentTint::Lavender => "c3abec",
+                        crate::settings::AccentTint::Mint => "93e6c2",
+                        crate::settings::AccentTint::Gold => "f3c874",
+                    }
+                ),
+            )
+            .env("RAFX_OVERLAY_OPACITY", settings.perf_opacity.clamp(40, 100).to_string())
+            .env("RAFX_PANEL_SCALE", format!("{}%", settings.perf_scale.clamp(50, 175)))
+            .env("RAFX_MENU_SCALE", format!("{}%", settings.menu_scale.clamp(75, 115)))
+            .env("RAFX_WEATHER_FIX", if settings.weather_fix { "1" } else { "0" })
+            .env("RAFX_D3D12_DRED", if settings.gpu_dred { "1" } else { "0" });
         command
             .env("RAFX_PERF_OVERLAY", if settings.perf_visible { "mini" } else { "off" })
-            .env("RAFX_PERF_LAYOUT", format!("{},{}", settings.perf_corner.value(), settings.perf_scale.clamp(75, 175)));
+            .env("RAFX_PERF_LAYOUT", format!("{},{}", settings.perf_corner.value(), settings.perf_scale.clamp(50, 175)))
+            .env("RAFX_ACHIEVEMENTS", if settings.achievement_popups { "1" } else { "0" })
+            .env("RAFX_ACHIEVEMENT_SOUND", if settings.achievement_sound { "1" } else { "0" })
+            .env("RAFX_ACHIEVEMENT_POS", settings.achievement_pos.env_value())
+            .env(
+                "RAFX_ACHIEVEMENT_LABEL",
+                crate::i18n::tr(settings.language, "Conquista desbloqueada", "Achievement unlocked"),
+            )
+            .env(
+                "RAFX_ACHIEVEMENT_SINGULAR",
+                crate::i18n::tr(settings.language, "Conquista", "Achievement"),
+            );
+        if !settings.ds_trigger_rumble {
+            command.env("RAFX_DS_TRIGGER_RUMBLE", "wall");
+        }
+        // `Prompts`, `frame_rate`, `upscaler`, and `upscaler_mode` are synchronized via
+        // `bindings.ini` / `settings.ini` instead of locking env vars so F10 stays live and editable.
+        if let Some(locale) = settings.game_language.locale_tag() {
+            command.env("RAFX_GAME_LANGUAGE", locale);
+        }
+        if settings.lazy_pipelines {
+            command.env("RAFX_LAZY_PIPELINES", "1");
+        }
+        if let Some(val) = settings.async_compute.value() {
+            command.env("RAFX_ASYNC_COMPUTE", val);
+        }
+        if settings.kept_mips_mb > 0 {
+            command.env("RAFX_KEPT_MIPS_MB", settings.kept_mips_mb.to_string());
+        }
+        if settings.dstorage_cache_gb > 0 {
+            command.env("RAFX_DSTORAGE_CACHE_GB", settings.dstorage_cache_gb.to_string());
+        }
+        if let Some(preset) = settings.dlss_preset.value() {
+            command.env("RAFX_DLSS_PRESET", preset);
+        }
+        if let Some(mode) = settings.dlss_int8.env_value() {
+            command
+                .env("RAFX_DLSS_INT8", mode)
+                .env("RAFX_DLSS_INT8_FG", if settings.dlss_int8_fg { "1" } else { "0" });
+            if let Some(dir) = crate::deps::dlss_int8_dir(settings.dlss_int8_dir.as_deref()) {
+                command.env("RAFX_DLSS_INT8_DIR", dir);
+            }
+        }
+        if settings.mfg_unlocker
+            && let Some(dll) = crate::deps::mfg_unlocker_path(settings.mfg_unlocker_dll.as_deref())
+        {
+            command.env("RAFX_MFG_UNLOCKER", dll);
+        }
+        if settings.ultrawide {
+            command.env("RAFX_ULTRAWIDE", "1");
+        }
+        if let Some(vsync) = settings.vsync.value() {
+            command.env("RAFX_VSYNC", vsync);
+        }
+        if !settings.allow_tearing {
+            command.env("RAFX_NO_TEARING", "1");
+        }
+        if settings.hdr_max_nits > 0 {
+            command.env("RAFX_HDR_MAX_NITS", settings.hdr_max_nits.to_string());
+        }
+        if let Some(bias_x10) = settings.mip_bias_x10 {
+            command.env("RAFX_MIP_BIAS", format!("{:.1}", f32::from(bias_x10) / 10.0));
+        }
         let start = &settings.start;
-        command
-            .env("RAFX_D3D12_DRED", "1")
-            .env("RAFX_WAIT_PIPELINES", "1")
-            .env("RAFX_FRAME_RATE", "30")
-            .env("RAFX_RESOLUTION", "1920x1080")
-            .env("RAFX_UPSCALER", "dlss")
-            .env("RAFX_UPSCALER_SCALE", "quality")
-            .env("RAFX_FRAME_GENERATION", "off");
+        if let Some(res) = start.resolution.value() {
+            command.env("RAFX_RESOLUTION", res);
+        }
         if start.stream_budget > 0 {
             command.arg("--stream-budget").arg(start.stream_budget.to_string());
         }
@@ -169,21 +259,18 @@ impl Runner {
         if crate::deps::fsr_present() {
             command.env("RAFX_FSR_PATH", crate::deps::fsr_dir());
         }
-        if settings.view_heap_uncapped {
-            command.env("RAFX_VIEW_HEAP", "uncapped");
+        if let Some(dir) = crate::deps::xess_dir(settings.xess_dir.as_deref()) {
+            command.env("RAFX_XESS_PATH", dir);
         }
         if let Some(owned) = owned_env_value(settings) {
             command.env("RAFX_OWNED", owned);
         }
-        if amd {
-            if settings.amd_antilag {
-                command.env("RAFX_ANTILAG2", "1");
-            }
-            if settings.amd_guard {
-                command.env("RAFX_COMPILER_GUARD", "1");
-            }
-        }
-        Self::spawn(RunKind::Play, command)
+        command
+    }
+
+    /// Opens the title with the chosen console and input.
+    pub fn play(game: &Path, settings: &Settings) -> std::io::Result<Runner> {
+        Self::spawn(RunKind::Play, Self::build_play_command(game, settings))
     }
 
     /// Compiles the title's pipelines with the window hidden, so the cache is
@@ -389,10 +476,12 @@ fn elevate_nv_profile(heap_mb: u32, lang: Language) -> ProfileEvent {
         if code == 0x8007_04C7 {
             return ProfileEvent::Cancelled;
         }
-        return ProfileEvent::Failed(match lang {
-            Language::Pt => format!("o pedido de administrador não abriu (0x{code:08X})"),
-            Language::En => format!("administrator prompt failed to open (0x{code:08X})"),
-        });
+        let code_hex = format!("{code:08X}");
+        return ProfileEvent::Failed(tf(
+            lang,
+            "administrator prompt failed to start (0x{0})",
+            &[&code_hex],
+        ));
     }
     if info.hProcess.is_invalid() {
         return ProfileEvent::Failed(
@@ -508,6 +597,58 @@ mod tests {
         assert_eq!(owned_env_value(&settings).as_deref(), Some("9PN4LLBR8RCH,9PLVSSH8849X"));
         settings.ultimate_edition = false;
         assert_eq!(owned_env_value(&settings).as_deref(), Some(VICE_CITY_PACK_ID));
+    }
+
+    #[test]
+    fn play_command_maps_env_vars_cleanly() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+        use crate::settings::{DlssInt8Mode, InputKind, Resolution, Upscaler, UpscalerScale};
+
+        let mut settings = Settings::default();
+        let dir = std::env::temp_dir().join(format!("rafx-runner-env-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mfg_dll = dir.join("mfg.dll");
+        std::fs::write(&mfg_dll, b"mz").unwrap();
+        let game = dir.join("game_scarlett_master.exe");
+
+        // Default: tearing on (no RAFX_NO_TEARING), Auto input leaves RAFX_PROMPTS unset.
+        let envs_default: std::collections::HashMap<String, String> = super::Runner::build_play_command(&game, &settings)
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.and_then(OsStr::to_str)?.to_owned())))
+            .collect();
+        assert!(!envs_default.contains_key("RAFX_NO_TEARING"));
+        assert!(!envs_default.contains_key("RAFX_TEARING"));
+        assert!(!envs_default.contains_key("RAFX_PROMPTS"));
+        assert!(!envs_default.contains_key("RAFX_VIEW_HEAP"));
+        assert!(!envs_default.contains_key("RAFX_WAIT_PIPELINES"));
+
+        // Toggled options: tearing disabled, MFG unlocker DLL path, valid DLSS INT8 preset, XeSS + 16:10 res.
+        settings.allow_tearing = false;
+        settings.input = InputKind::PlayStation;
+        settings.dlss_int8 = DlssInt8Mode::AutoPrecision;
+        settings.dlss_int8_fg = false;
+        settings.mfg_unlocker = true;
+        settings.mfg_unlocker_dll = Some(mfg_dll.clone());
+        settings.start.upscaler = Upscaler::Xess;
+        settings.start.scale = UpscalerScale::UltraQuality;
+        settings.start.resolution = Resolution::P1600;
+
+        let envs_custom: std::collections::HashMap<String, String> = super::Runner::build_play_command(&game, &settings)
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.and_then(OsStr::to_str)?.to_owned())))
+            .collect();
+        assert_eq!(envs_custom.get("RAFX_NO_TEARING").map(String::as_str), Some("1"));
+        assert!(!envs_custom.contains_key("RAFX_PROMPTS"));
+        assert!(!envs_custom.contains_key("RAFX_FRAME_RATE"));
+        assert!(!envs_custom.contains_key("RAFX_UPSCALER"));
+        assert!(!envs_custom.contains_key("RAFX_UPSCALER_SCALE"));
+        assert_eq!(envs_custom.get("RAFX_DLSS_INT8").map(String::as_str), Some("auto-precision"));
+        assert_eq!(envs_custom.get("RAFX_DLSS_INT8_FG").map(String::as_str), Some("0"));
+        assert_eq!(envs_custom.get("RAFX_MFG_UNLOCKER").map(PathBuf::from).as_ref(), Some(&mfg_dll));
+        assert_eq!(envs_custom.get("RAFX_RESOLUTION").map(String::as_str), Some("2560x1600"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

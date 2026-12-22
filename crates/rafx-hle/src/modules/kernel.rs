@@ -403,7 +403,12 @@ fn refuse(file: &str) {
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if !refused.contains(&file) {
-        tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
+        if file == "rpcrt4.dll" {
+            // Expected startup probe for desktop RPC UUIDs not shipped in console titles.
+            tracing::debug!(dll = file, "host DLL: outside the host policy, refused");
+        } else {
+            tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
+        }
         refused.push(file);
     }
 }

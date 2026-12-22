@@ -1230,6 +1230,9 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/rafx` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// In-game achievement progress/unlock recorder (`apps/rafx` `hooks.rs` `achievements`)
+    /// and static `.data` table address for offline hydration (`rafx_hle::achievements`).
+    pub achievements: Option<Achievements>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2085,6 +2088,21 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    achievements: Some(Achievements {
+        // push r15..rbx; sub rsp, 28h
+        record_progress: Function {
+            rva: 0x220_C530,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 28h
+        sync_profile: Function {
+            rva: 0x1B6_F450,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        table_rva: 0x713_4028,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2227,6 +2245,17 @@ pub struct Population {
     pub vehicle_parked_density: Function,
 }
 
+/// Title achievement manager detours and static `.data` table RVA (`CAchievement`).
+#[derive(Debug, Clone, Copy)]
+pub struct Achievements {
+    /// `ach_record_progress(idx, slot_ptr, source)`: called locally whenever progress or unlock changes.
+    pub record_progress: Function,
+    /// `ach_sync_loaded_profile()`: called when a loaded profile buffer merges with `.data` slots.
+    pub sync_profile: Function,
+    /// `.data` RVA of the 55-entry (`0..=54`, 40 bytes/entry) `CAchievement` definition/progress table.
+    pub table_rva: usize,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2314,5 +2343,17 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn achievement_hook_table_is_consistent() {
+        let a = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.achievements)
+            .expect("1.0.2.1 achievements entry");
+        assert!(a.record_progress.entry.len() >= 5 && a.record_progress.entry.len() <= 19);
+        assert!(a.sync_profile.entry.len() >= 5 && a.sync_profile.entry.len() <= 19);
+        assert!(a.record_progress.rip_relative.is_empty());
+        assert!(a.sync_profile.rip_relative.is_empty());
+        assert_ne!(a.table_rva, 0);
     }
 }

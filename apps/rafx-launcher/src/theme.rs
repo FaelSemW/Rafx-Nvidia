@@ -1,12 +1,15 @@
 //! The launcher's face: the palette, the fonts and the little hand-drawn
 //! widgets every screen is built from.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Response,
     RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 
 use crate::assets;
+use crate::settings::AccentTint;
 
 // --- The palette ---------------------------------------------------------
 
@@ -30,6 +33,25 @@ pub const MINT: Color32 = Color32::from_rgb(0x93, 0xe6, 0xc2);
 pub const GOLD: Color32 = Color32::from_rgb(0xf3, 0xc8, 0x74);
 pub const ROSE: Color32 = Color32::from_rgb(0xf4, 0x82, 0x9c);
 
+static ACCENT_RGB: AtomicU32 = AtomicU32::new(0xf4_a3_c8);
+static SPARKLES_ON: AtomicBool = AtomicBool::new(true);
+
+pub fn set_appearance(tint: AccentTint, sparkles: bool) {
+    let rgb = match tint {
+        AccentTint::Pink => 0xf4_a3_c8,
+        AccentTint::Lavender => 0xc3_ab_ec,
+        AccentTint::Mint => 0x93_e6_c2,
+        AccentTint::Gold => 0xf3_c8_74,
+    };
+    ACCENT_RGB.store(rgb, Ordering::Relaxed);
+    SPARKLES_ON.store(sparkles, Ordering::Relaxed);
+}
+
+pub fn accent() -> Color32 {
+    let rgb = ACCENT_RGB.load(Ordering::Relaxed);
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
 pub const RADIUS: CornerRadius = CornerRadius::same(16);
 
 // --- Fonts ---------------------------------------------------------------
@@ -42,7 +64,26 @@ pub fn body(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-pub fn install_fonts(ctx: &egui::Context) {
+pub fn install_fonts(ctx: &egui::Context, eager_system: bool) {
+    let mut fonts = build_base_fonts(eager_system);
+    if eager_system {
+        append_cjk_fonts(&mut fonts);
+    }
+    ctx.set_fonts(fonts);
+    if !eager_system {
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("rafx-fonts".into())
+            .spawn(move || {
+                let mut full = build_base_fonts(true);
+                append_cjk_fonts(&mut full);
+                ctx.set_fonts(full);
+                ctx.request_repaint();
+            });
+    }
+}
+
+fn build_base_fonts(load_system: bool) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "quicksand".to_owned(),
@@ -52,15 +93,63 @@ pub fn install_fonts(ctx: &egui::Context) {
         "cherry".to_owned(),
         std::sync::Arc::new(egui::FontData::from_static(assets::CHERRY_BOMB)),
     );
-    fonts
+    let prop = fonts
         .families
         .get_mut(&FontFamily::Proportional)
-        .expect("the default proportional family")
-        .insert(0, "quicksand".to_owned());
+        .expect("the default proportional family");
+    prop.insert(0, "quicksand".to_owned());
+    let mut display_family = vec!["cherry".to_owned()];
+    if load_system {
+        // Windows fallback fonts for Cyrillic, Extended Latin and Arabic glyphs.
+        for (name, file, index) in [
+            ("segoeui", "segoeui.ttf", 0),
+            ("tahoma", "tahoma.ttf", 0),
+        ] {
+            if install_windows_font(&mut fonts, name, file, index) {
+                display_family.push(name.to_owned());
+            }
+        }
+    }
     fonts
         .families
-        .insert(FontFamily::Name("display".into()), vec!["cherry".to_owned()]);
-    ctx.set_fonts(fonts);
+        .insert(FontFamily::Name("display".into()), display_family);
+    fonts
+}
+
+fn append_cjk_fonts(fonts: &mut egui::FontDefinitions) {
+    // Load CJK Windows fonts if installed so all 14 locales + native language picker render without tofu boxes.
+    for (name, candidates) in [
+        ("yugothic", &["YuGothR.ttc", "msgothic.ttc", "meiryo.ttc"][..]),
+        ("malgun", &["malgun.ttf"][..]),
+        ("msyh", &["msyh.ttc"][..]),
+        ("msjh", &["msjh.ttc"][..]),
+    ] {
+        for file in candidates {
+            if install_windows_font(fonts, name, file, 0) {
+                break;
+            }
+        }
+    }
+}
+
+fn install_windows_font(
+    fonts: &mut egui::FontDefinitions,
+    name: &str,
+    file: &str,
+    index: u32,
+) -> bool {
+    let win_dir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    let path = std::path::PathBuf::from(win_dir).join("Fonts").join(file);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = index;
+    fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(data));
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        prop.push(name.to_owned());
+    }
+    true
 }
 
 pub fn apply_style(ctx: &egui::Context) {
@@ -136,6 +225,9 @@ pub fn paint_backdrop(ui: &Ui) {
     painter.circle_filled(glow.center(), 180.0, alpha(PURPLE, 18));
 
     let time = ui.ctx().input(|i| i.time) as f32;
+    if !SPARKLES_ON.load(Ordering::Relaxed) {
+        return;
+    }
     let mut seed = 0x9e37_79b9_u32;
     let mut rand = || {
         seed ^= seed << 13;
@@ -230,10 +322,18 @@ pub fn pill_sized(ui: &mut Ui, label: &str, primary: bool, min_width: Option<f32
 }
 
 /// [`pill`] that can also be drawn disabled (still laid out, not clicked).
+/// Picks high-contrast foreground ink (`VOID` or `TEXT`) for a filled control background.
+pub fn contrast_on(bg: Color32) -> Color32 {
+    let luminance = 0.2126 * f32::from(bg.r()) + 0.7152 * f32::from(bg.g()) + 0.0722 * f32::from(bg.b());
+    if luminance >= 145.0 { VOID } else { TEXT }
+}
+
 pub fn pill_state(ui: &mut Ui, label: &str, primary: bool, min_width: Option<f32>, enabled: bool) -> Response {
     let font = body(13.5);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), TEXT);
-    let mut size = galley.size() + vec2(34.0, 16.0);
+    // Measure first without relying on text color, then layout with the final ink color
+    // so epaint does not lock in white `TEXT` over bright accent fills like Gold.
+    let measured = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), TEXT);
+    let mut size = measured.size() + vec2(34.0, 16.0);
     if let Some(w) = min_width {
         size.x = size.x.max(w);
     }
@@ -243,12 +343,14 @@ pub fn pill_state(ui: &mut Ui, label: &str, primary: bool, min_width: Option<f32
     let (fill, text_color, border) = if !enabled {
         (alpha(CARD_TOP, 120), FAINT, alpha(BORDER, 120))
     } else if primary {
-        let fill = if hovered { mix(PINK, Color32::WHITE, 0.18) } else { PINK };
-        (fill, VOID, alpha(PINK, 0))
+        let acc = accent();
+        let fill = if hovered { mix(acc, Color32::WHITE, 0.18) } else { acc };
+        (fill, contrast_on(fill), alpha(acc, 0))
     } else {
         let fill = if hovered { CARD_TOP } else { alpha(CARD_TOP, 200) };
         (fill, TEXT, BORDER)
     };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(11), fill);
     if border.a() > 0 {
@@ -268,7 +370,7 @@ pub fn segment(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, CornerRadius::same(8), PINK);
+        painter.rect_filled(rect, CornerRadius::same(8), accent());
     } else if response.hovered() {
         painter.rect_filled(rect, CornerRadius::same(8), alpha(PURPLE_DEEP, 70));
     }
@@ -306,7 +408,7 @@ pub fn toggle(ui: &mut Ui, label: &str, on: &mut bool) -> Response {
     let switch = Rect::from_min_size(pos2(rect.right() - 40.0, rect.center().y - 9.0), vec2(40.0, 18.0));
     let painter = ui.painter();
     painter.galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, TEXT);
-    painter.rect_filled(switch, CornerRadius::same(9), if *on { PINK } else { BORDER });
+    painter.rect_filled(switch, CornerRadius::same(9), if *on { accent() } else { BORDER });
     let knob_x = if *on { switch.right() - 9.0 } else { switch.left() + 9.0 };
     painter.circle_filled(pos2(knob_x, switch.center().y), 6.5, if *on { VOID } else { MUTED });
     if response.hovered() {
@@ -345,7 +447,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, height: f32) {
 pub fn card_title(ui: &mut Ui, title: &str) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-        star(ui.painter(), rect.center(), 6.0, PINK);
+        star(ui.painter(), rect.center(), 6.0, accent());
         ui.label(RichText::new(title).size(14.0).color(TEXT).strong());
     });
     ui.add_space(6.0);

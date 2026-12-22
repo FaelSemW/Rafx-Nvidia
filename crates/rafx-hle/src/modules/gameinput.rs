@@ -36,6 +36,10 @@ pub mod mnk;
 pub mod playstation;
 mod haptics;
 mod ps5_trigger;
+mod script;
+mod sdl;
+mod stats;
+pub(crate) mod sticks;
 mod touchpad;
 pub(crate) use mnk::aim_settings;
 
@@ -43,9 +47,6 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
-mod script;
-mod sdl;
-mod stats;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -829,6 +830,7 @@ impl Hub {
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
         }
+        host_pad = sticks::shaped(host_pad, || !f10_open() && crate::mouselook::menu_or_paused().is_none());
         let (pad, keys) = held_at_menu(menu_input(host_pad, perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();

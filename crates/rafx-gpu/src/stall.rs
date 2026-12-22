@@ -253,25 +253,20 @@ pub(crate) fn start() {
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
         let _ = std::thread::Builder::new().name("rafx-stall".into()).spawn(|| {
-            let mut frame = crate::frame::current();
-            let mut since = std::time::Instant::now();
-            // Said at the time, and once more at three times it (what
-            // moved between the two tells a slow wait from a stuck one).
-            let mut said = 0;
+            let boot = std::time::Instant::now();
+            let elapsed_ms = || boot.elapsed().as_millis() as u64;
+            let counts = crate::pipeline::compile_counts;
+            let mut clock = StallClock::new(crate::frame::current(), elapsed_ms(), counts());
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
-                let now = crate::frame::current();
-                if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
-                    continue;
-                }
-                let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
-                    said += 1;
-                    say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 1 {
+                if let Some((said, s, dump)) = clock.step(crate::frame::current(), elapsed_ms(), counts(), after_s()) {
+                    let frame = clock.frame;
+                    if said >= 1 {
+                        say(&format!("no frame begun for {s} s (frame {frame})"));
+                    }
+                    if dump {
                         // Dump stacks at the first stall report (20 s default) so we
                         // capture deadlocks before the title's 30 s watchdog kills the
                         // process (#122).
@@ -281,6 +276,57 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+struct StallClock {
+    frame: u64,
+    since_ms: u64,
+    said: u8,
+    pipeline_counts: (u64, u64),
+    was_compiling: bool,
+}
+
+impl StallClock {
+    fn new(frame: u64, now_ms: u64, pipeline_counts: (u64, u64)) -> Self {
+        let compiling = frame <= 1 && (pipeline_counts.0 > 0 || pipeline_counts.1 > 0);
+        Self { frame, since_ms: now_ms, said: 0, pipeline_counts, was_compiling: compiling }
+    }
+
+    fn step(&mut self, now_frame: u64, now_ms: u64, pipeline_counts: (u64, u64), after_s: u64) -> Option<(u8, u64, bool)> {
+        if now_frame != self.frame {
+            self.frame = now_frame;
+            self.since_ms = now_ms;
+            self.said = 0;
+            self.pipeline_counts = pipeline_counts;
+            self.was_compiling = now_frame <= 1 && (pipeline_counts.0 > 0 || pipeline_counts.1 > 0);
+            return None;
+        }
+        let compiling_at_boot = now_frame <= 1 && (pipeline_counts.0 > 0 || pipeline_counts.1 > 0);
+        if compiling_at_boot {
+            self.was_compiling = true;
+            if pipeline_counts != self.pipeline_counts {
+                self.since_ms = now_ms;
+                self.said = 0;
+                self.pipeline_counts = pipeline_counts;
+                return None;
+            }
+        } else {
+            if self.was_compiling {
+                self.was_compiling = false;
+                self.since_ms = now_ms;
+                self.said = 0;
+            }
+            self.pipeline_counts = pipeline_counts;
+        }
+        let threshold_s = if compiling_at_boot { after_s.saturating_mul(3) } else { after_s };
+        let second_s = threshold_s.saturating_mul(3);
+        let s = now_ms.saturating_sub(self.since_ms) / 1000;
+        if (self.said == 0 && s >= threshold_s) || (self.said == 1 && s >= second_s) {
+            self.said += 1;
+            return Some((self.said, s, self.said == 1));
+        }
+        None
+    }
 }
 
 /// What prints every thread's stack (`rafx_loader::dump_stacks`,
@@ -396,5 +442,35 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StallClock;
+
+    #[test]
+    fn active_cold_boot_precompile_defers_stall_dump_until_idle_or_stuck() {
+        let mut clock = StallClock::new(1, 0, (100, 8));
+        // Pipeline counts keep advancing: 25 s elapsed never triggers a 20 s dump.
+        assert_eq!(clock.step(1, 15_000, (60, 8), 20), None);
+        assert_eq!(clock.step(1, 25_000, (30, 8), 20), None);
+        // Even one heavy PSO lasting 35 s stays below the 60 s compile threshold.
+        assert_eq!(clock.step(1, 59_000, (30, 8), 20), None);
+        // When pipeline compilation finishes cleanly, the 20 s idle window starts fresh.
+        assert_eq!(clock.step(1, 60_000, (0, 0), 20), None);
+        assert_eq!(clock.step(1, 79_000, (0, 0), 20), None);
+        assert_eq!(clock.step(1, 80_000, (0, 0), 20), Some((1, 20, true)));
+        assert_eq!(clock.step(1, 120_000, (0, 0), 20), Some((2, 60, false)));
+    }
+
+    #[test]
+    fn truly_stuck_precompile_and_gameplay_frames_still_report_stalls() {
+        let mut boot_stuck = StallClock::new(1, 0, (12, 4));
+        assert_eq!(boot_stuck.step(1, 59_000, (12, 4), 20), None);
+        assert_eq!(boot_stuck.step(1, 60_000, (12, 4), 20), Some((1, 60, true)));
+
+        let mut gameplay = StallClock::new(5, 0, (4, 1));
+        assert_eq!(gameplay.step(5, 20_000, (4, 1), 20), Some((1, 20, true)));
     }
 }

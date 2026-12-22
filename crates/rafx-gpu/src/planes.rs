@@ -33,6 +33,7 @@ SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    float alpha_mul;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -50,7 +51,7 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col = plane.Sample(stretch, c.uv) * saturate(alpha_mul);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -126,7 +127,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: 3,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -257,6 +258,39 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_inner(host, list, back, [0, 0, size[0] as i32, size[1] as i32], format, plane, viewed, blend, 1.0)
+}
+
+/// Records into `list` the draw of `plane` (premultiplied `R8G8B8A8_UNORM`)
+/// blended over `back` (`format`) inside pixel bounds `[left, top, right, bottom]`,
+/// modulated by `alpha` (`0.0..=1.0`, premultiplied).
+pub(crate) fn record_rect_alpha(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    rect: [i32; 4],
+    alpha: f32,
+) -> bool {
+    record_inner(host, list, back, rect, format, plane, DXGI_FORMAT_R8G8B8A8_UNORM, true, alpha)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_inner(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    rect: [i32; 4],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    alpha: f32,
+) -> bool {
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return false;
+    }
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -282,18 +316,22 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let constants = [
+            crate::hdr::paper_white().to_bits(),
+            flags,
+            alpha.clamp(0.0, 1.0).to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
+            TopLeftX: rect[0] as f32,
+            TopLeftY: rect[1] as f32,
+            Width: (rect[2] - rect[0]) as f32,
+            Height: (rect[3] - rect[1]) as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.RSSetScissorRects(&[RECT { left: rect[0], top: rect[1], right: rect[2], bottom: rect[3] }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }

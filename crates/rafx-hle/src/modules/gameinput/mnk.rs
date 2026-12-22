@@ -217,6 +217,10 @@ pub(crate) fn menu_open() -> bool {
     MENU_OPEN.load(Relaxed)
 }
 
+pub(crate) fn set_menu_open(open: bool) {
+    MENU_OPEN.store(open, Release);
+}
+
 /// The native look's settings (`crate::mouselook`): `NativeAim` (1, or 0
 /// for the right stick only), `AimSensitivity` (radians per mouse count,
 /// unset: 0.0015), `InvertY` (0 or 1) and `MenuMouse` (1, or 0 for the
@@ -270,6 +274,15 @@ impl PromptMode {
             _ => return None,
         })
     }
+
+    pub fn from_env() -> Option<Self> {
+        std::env::var("RAFX_PROMPTS").ok().and_then(|v| Self::parse(&v))
+    }
+}
+
+pub(crate) fn os_button_down(vk: u8) -> bool {
+    // SAFETY: plain Win32 query on virtual key code.
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
 
 /// Vehicle controls settings (`crate::vehicle`), from `bindings.ini`:
@@ -1290,6 +1303,10 @@ pub(crate) fn set_binding(control_key: &str, vk: Option<u8>) -> Result<PathBuf, 
     mutate_key(control_key, aliases, &val)
 }
 
+pub(crate) fn reset_binding(meta: &ControlMeta) -> Result<PathBuf, String> {
+    mutate_key(meta.key, meta.aliases, meta.default_text)
+}
+
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     let Some(lock) = store() else {
         return Err("bindings.ini not active".to_owned());
@@ -1889,6 +1906,36 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         }
     }
     crate::mouselook::window_message(hwnd, message, lparam);
+    if MENU_OPEN.load(Relaxed) {
+        match message {
+            wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONDBLCLK
+            | wm::WM_LBUTTONUP
+            | wm::WM_MOUSEWHEEL => {
+                super::note_input(super::LastInput::KeyboardMouse);
+                crate::settings::menu::pointer::window_message(hwnd as _, message, wparam, lparam);
+                return Some(0);
+            }
+            wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONDBLCLK
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_XBUTTONUP => return Some(0),
+            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+                // SAFETY: plain Win32 calls on the window's thread; a system cursor.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return Some(1);
+            }
+            wm::WM_KILLFOCUS => {
+                forget_buttons();
+                crate::settings::menu::pointer::cancel();
+            }
+            _ => {}
+        }
+    }
     if !MENU_OPEN.load(Relaxed)
         && matches!(
             message,

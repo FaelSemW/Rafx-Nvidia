@@ -11,6 +11,7 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod achievements;
 pub mod firstperson;
 mod host;
 pub mod modules;
@@ -21,6 +22,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod stats;
 pub mod vehicle;
 
 pub use host::HostPolicy;

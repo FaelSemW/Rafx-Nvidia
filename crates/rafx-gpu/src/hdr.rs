@@ -6,7 +6,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -21,6 +21,16 @@ use windows::core::Interface;
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
+/// Overridden SDR HUD paper-white brightness from `settings.ini` (`0` = unset, bits of `f32`).
+static PAPER_WHITE_ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the HDR HUD paper-white brightness preference from `settings.ini` (or `None` for default 150 nits).
+pub fn ask_paper_white(nits: Option<f32>) {
+    let bits = nits
+        .filter(|v| v.is_finite())
+        .map_or(0, |v| v.clamp(80.0, 500.0).to_bits());
+    PAPER_WHITE_ASKED.store(bits, Ordering::Release);
+}
 
 /// Sets the HDR10 preference from `settings.ini` (before the first HDR query).
 pub fn ask_hdr(on: bool) {
@@ -63,16 +73,23 @@ pub fn status() -> String {
 
 /// SDR UI paper white brightness in nits on an HDR10 output (`RAFX_HDR_PAPER_WHITE`, 80..=500, default 150).
 pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
+    static ENV: OnceLock<Option<f32>> = OnceLock::new();
+    if let Some(nits) = *ENV.get_or_init(|| {
         std::env::var("RAFX_HDR_PAPER_WHITE")
             .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
-    })
+            .map(|v| v.clamp(80.0, 500.0))
+    }) {
+        return nits;
+    }
+    let asked = PAPER_WHITE_ASKED.load(Ordering::Acquire);
+    if asked != 0 {
+        f32::from_bits(asked)
+    } else {
+        150.0
+    }
 }
 
 /// SMPTE ST 2084 constants.

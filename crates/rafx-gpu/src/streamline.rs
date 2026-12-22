@@ -541,6 +541,16 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: Streamline's terminated message, for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    // Streamline emits benign startup probe warnings when offline OTA manifests or
+    // optional companion plugins (`sl.dlss.dll`) exist in `RAFX_DLSS_PATH`. Keep them
+    // at debug level so genuine warnings remain prominent.
+    let benign_startup_probe = kind == 1
+        && (text.contains("getOTAPluginForFeature")
+            || text.contains("Ignoring plugin 'sl.dlss' since it"));
+    if benign_startup_probe {
+        tracing::debug!("Streamline: {text}");
+        return;
+    }
     match kind {
         2 => tracing::error!("Streamline: {text}"),
         1 => tracing::warn!("Streamline: {text}"),

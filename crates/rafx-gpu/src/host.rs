@@ -673,6 +673,7 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
+    crate::rt::trim_live_tables();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -1076,6 +1077,13 @@ pub(crate) fn submitting_now() -> String {
     )
 }
 
+/// Fault reporting may run inside submission or on the thread that owns
+/// the lock. Take only owned data and never wait for a writer or poison.
+fn try_snapshot<T, U>(lock: &Mutex<T>, copy: impl FnOnce(&T) -> U) -> Option<U> {
+    let guard = lock.try_lock().ok()?;
+    Some(copy(&guard))
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
 /// and the trail.
@@ -1108,7 +1116,10 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {
+        text.push_str("; object trail unavailable");
+        return text;
+    };
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
@@ -1127,17 +1138,12 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
-    let line = match LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
-            return;
-        }
+    let Some(flights) = line_snapshot(0) else {
+        tracing::error!("device removal: line of flights unavailable");
+        return;
     };
-    let flights = flights_of(&line);
     if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", 0, true);
+        say_flights(&flights, "in the line at the removal", true);
     }
 }
 
@@ -1575,15 +1581,43 @@ pub(crate) fn frame_thread() {
 /// the debug layer's first error, if any (`RAFX_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let mut text = what.to_string();
-    let mut removed = false;
-    if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            text.push_str(&format!("; device removed: {e}"));
-            log_removal_context();
+    let host = host();
+    // SAFETY: a plain query.
+    let reason = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err());
+    finish_failure(host, failure_details(what.to_string(), reason, String::new))
+}
+
+fn failure_details(
+    mut text: String, reason: Option<impl std::fmt::Display>, context: impl FnOnce() -> String,
+) -> (String, bool) {
+    let Some(reason) = reason else { return (text, false) };
+    text.push_str(&format!("; device removed: {reason}"));
+    text.push_str(&context());
+    (text, true)
+}
+
+/// Query the device only on a failed signal. Keep the original runs alive
+/// for DRED even though the submission scratch vectors have been reused.
+fn signal_result<T, E: std::fmt::Display, D: std::fmt::Display>(
+    result: Result<T, E>,
+    status: impl FnOnce() -> Option<D>,
+    context: impl FnOnce() -> String,
+    fatal: impl FnOnce((String, bool)) -> T,
+) -> T {
+    match result {
+        Ok(sent) => sent,
+        Err(e) => {
+            let text = format!("a submission sent ahead could not be followed by a signal ({e})");
+            fatal(failure_details(text, status(), context))
         }
+    }
+}
+
+fn finish_failure(host: Option<&Host>, (mut text, removed): (String, bool)) -> ! {
+    if removed {
+        log_removal_context();
+    }
+    if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -9150,7 +9184,7 @@ impl Host {
                     // not known here, so all are named. (With the fault
                     // report on, fences stay blocked and the wait for the
                     // first unfinished flight names it, [`wait_card`].)
-                    say_flights(&flights, "landing at the removal", 3, true);
+                    say_flights(&flight_snapshot(&flights, 3), "landing at the removal", true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
@@ -10533,10 +10567,13 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
-                Ok(sent) => sent,
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
-            };
+            let (marks, fence) = signal_result(
+                signalled,
+                // SAFETY: a plain query on the device that submitted these runs.
+                || unsafe { self.device.GetDeviceRemovedReason() }.err(),
+                || format!("{}{}", self.removal_data(runs), last_notes(runs)),
+                |details| finish_failure(Some(self), details),
+            );
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
             }
@@ -10637,13 +10674,18 @@ impl Host {
                                 let held = if timing() { &runs[i..=i] } else { &runs[..] };
                                 tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                                 for (n, run) in held.iter().enumerate() {
-                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                    // (all of them: the one the card stopped in may be the
-                                    // list's first, as vkd3d-proton's breadcrumbs showed)
-                                    for note in notes.iter().take(400) {
-                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    let pipelines = describe_pipelines(try_snapshot(&run.pipelines, Clone::clone).as_deref());
+                                    if let Some((total, notes)) = try_snapshot(&run.notes, |notes| {
+                                        (notes.len(), notes.iter().take(400).map(|n| n.0.chars().take(6000).collect::<String>()).collect::<Vec<_>>())
+                                    }) {
+                                        tracing::warn!("  unfinished list {n}: {total} commands, pipelines {pipelines}");
+                                        // (all of them: the one the card stopped in may be the
+                                        // list's first, as vkd3d-proton's breadcrumbs showed)
+                                        for note in notes {
+                                            tracing::warn!("  unfinished list {n} command: {note}");
+                                        }
+                                    } else {
+                                        tracing::warn!("  unfinished list {n}: notes unavailable, pipelines {pipelines}");
                                     }
                                 }
                             }
@@ -10731,8 +10773,8 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
+                let pipelines = describe_pipelines(try_snapshot(&run.pipelines, Clone::clone).as_deref());
+                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines}", runs.len());
             }
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
@@ -10883,25 +10925,32 @@ impl Host {
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
-                    if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
-                    } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
+                    if let Some(r) = run {
+                        let notes = try_snapshot(&r.notes, Clone::clone);
+                        if notes.is_none() {
+                            text.push_str(", notes unavailable");
+                        }
+                        // The k-th marker command is the k-th note.
+                        let markers: Vec<(u32, String)> = notes.map_or_else(Vec::new, |notes| {
+                            history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                                .zip(notes.iter())
+                                .map(|((at, _), (note, range))| {
+                                    let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+                                    (at as u32, format!("{note}{}", place.unwrap_or_default()))
+                                })
+                                .collect()
+                        });
+                        if done > 0 {
+                            text.push_str(&in_flight(history, &markers, done as usize));
+                        } else {
+                            let pipelines = describe_pipelines(try_snapshot(&r.pipelines, Clone::clone).as_deref());
+                            text.push_str(&format!(", its pipelines {pipelines}"));
+                        }
+                    } else if done > 0 {
+                        text.push_str(&in_flight(history, &[], done as usize));
                     }
                 }
                 plain = p.pNext;
@@ -13402,15 +13451,68 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
         .collect()
 }
 
+struct FlightReport {
+    number: u64,
+    queue: usize,
+    fence: u64,
+    total: usize,
+    lists: Vec<ListReport>,
+}
+
+struct ListReport {
+    index: usize,
+    pipelines: Option<Vec<std::sync::Arc<str>>>,
+    #[cfg(feature = "diagnostics")]
+    notes: Option<(usize, Vec<String>)>,
+}
+
+fn describe_pipelines(pipelines: Option<&[std::sync::Arc<str>]>) -> String {
+    match pipelines {
+        Some(pipelines) => format!("{pipelines:?}"),
+        None => "unavailable".into(),
+    }
+}
+
+fn flight_snapshot(flights: &[&Flight], noted: usize) -> Vec<FlightReport> {
+    let mut reports = Vec::with_capacity(flights.len());
+    for (i, f) in flights.iter().enumerate() {
+        let mut lists = Vec::with_capacity(f.order.len());
+        for &n in &f.order {
+            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
+            lists.push(ListReport {
+                index: n,
+                pipelines: try_snapshot(&list.pipelines, Clone::clone),
+                #[cfg(feature = "diagnostics")]
+                notes: try_snapshot(&list.notes, |notes| {
+                    let take = if i < noted { 400 } else { 0 };
+                    (notes.len(), notes.iter().take(take).map(|n| n.0.clone()).collect())
+                }),
+            });
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (i, noted);
+        reports.push(FlightReport { number: f.number, queue: f.queue, fence: f.fence, total: f.order.len(), lists });
+    }
+    reports
+}
+
+fn line_snapshot(noted: usize) -> Option<Vec<FlightReport>> {
+    let line = try_snapshot(&LINE, |line| {
+        let flights = flights_of(line);
+        flight_snapshot(&flights, noted)
+    });
+    line
+}
+
 /// Says `flights` (oldest first, the order they land in; each host queue
 /// runs its own in that order): their numbers, then each one's lists in
 /// the order they run, each with its
 /// pipelines (the title's programs it binds, and of the layer's own passes
 /// the host ray-tracing builds and position copies) and, for the
-/// first `noted` flights in a diagnostics build, the commands it noted
+/// first flights with captured notes in a diagnostics build, the commands it noted
 /// (`RAFX_D3D12_DRED`). `what` heads every line; `error` says them as
 /// errors, else as warnings.
-fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
+fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
     macro_rules! say {
         ($($t:tt)*) => {
             if error { tracing::error!($($t)*) } else { tracing::warn!($($t)*) }
@@ -13418,30 +13520,29 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     }
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
     say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
-    for (i, f) in flights.iter().enumerate() {
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (i, noted);
-        for (k, &n) in f.order.iter().enumerate() {
-            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in flights {
+        for (k, list) in f.lists.iter().enumerate() {
+            let pipelines = describe_pipelines(list.pipelines.as_deref());
             #[cfg(feature = "diagnostics")]
-            let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(feature = "diagnostics")]
-            let count = format!("{} commands noted, ", notes.len());
+            let count = match &list.notes {
+                Some((len, _)) => format!("{len} commands noted, "),
+                None => "notes unavailable, ".to_owned(),
+            };
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
             say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
+                "{what}, submission {} ({} queue, fence {}), list {} ({} of {} as they run): {count}pipelines {pipelines}",
                 f.number,
                 crate::queues::name(f.queue),
                 f.fence,
+                list.index,
                 k + 1,
-                f.order.len()
+                f.total
             );
             #[cfg(feature = "diagnostics")]
-            if i < noted {
-                for note in notes.iter().take(400) {
-                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
+            if let Some((_, notes)) = &list.notes {
+                for note in notes {
+                    say!("{what}, submission {}, list {} command: {}", f.number, list.index, note.chars().take(6000).collect::<String>());
                 }
             }
         }
@@ -13455,16 +13556,15 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
 /// when a wait for the card does not end ([`wait_card`]).
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
-    let Ok(line) = LINE.try_lock() else {
-        tracing::warn!("unfinished: the line of flights is locked");
+    let Some(flights) = line_snapshot(1) else {
+        tracing::warn!("unfinished: line of flights unavailable");
         return;
     };
-    let flights = flights_of(&line);
     if flights.is_empty() {
         tracing::warn!("unfinished: no flight in the line");
         return;
     }
-    say_flights(&flights, "unfinished", 1, false);
+    say_flights(&flights, "unfinished", false);
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
@@ -14634,8 +14734,8 @@ impl Host {
             // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
             // transition directly `state -> PRESENT` below.
             let overlay = if crate::overlay::shown() {
-                if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
                 crate::overlay::record(self, list, &back, format, width, height)
             } else {
@@ -15389,15 +15489,24 @@ impl Host {
     }
 }
 
+fn tail_notes(notes: &Mutex<Vec<Note>>) -> Option<(usize, Vec<String>)> {
+    try_snapshot(notes, |notes| {
+        (notes.len(), notes.iter().rev().take(6).rev().map(|n| n.0.clone()).collect())
+    })
+}
+
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with
 /// `RAFX_D3D12_DRED`).
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
-        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-        for (n, _) in notes.iter().rev().take(6).rev() {
-            text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
+        let Some((total, notes)) = tail_notes(&r.notes) else {
+            text.push_str(&format!("; list {i} notes unavailable"));
+            continue;
+        };
+        for n in notes {
+            text.push_str(&format!("; list {i} of {}, of its {total}: {n}", runs.len()));
         }
     }
     text
@@ -16854,5 +16963,67 @@ mod borderless_tests {
             let after = GetThreadDpiAwarenessContext();
             assert_ne!(AreDpiAwarenessContextsEqual(before, after), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn successful_signal_never_queries_or_reports() {
+        let sent = signal_result(
+            Ok::<_, &str>(42),
+            || -> Option<&str> { panic!("queried") },
+            || panic!("collected"),
+            |_| panic!("failed"),
+        );
+        assert_eq!(sent, 42);
+    }
+
+    #[test]
+    fn failed_signal_queries_once_and_only_collects_for_removal() {
+        for reason in [None, Some("lost")] {
+            let (mut queries, mut collections, mut failures) = (0, 0, 0);
+            let (text, removed) = signal_result(
+                Err("signal error"),
+                || {
+                    queries += 1;
+                    reason
+                },
+                || {
+                    collections += 1;
+                    "; page fault; last note".into()
+                },
+                |report| {
+                    failures += 1;
+                    report
+                },
+            );
+            let prefix = "a submission sent ahead could not be followed by a signal (signal error)";
+            assert_eq!((queries, collections, failures), (1, i32::from(reason.is_some()), 1));
+            assert_eq!(removed, reason.is_some());
+            assert!(text.starts_with(prefix));
+            if reason.is_some() {
+                assert!(text.contains("; device removed: lost; page fault; last note"));
+            } else {
+                assert_eq!(text, prefix);
+            }
+        }
+    }
+
+    #[test]
+    fn removal_diagnostics_skip_busy_metadata_and_line_locks() {
+        let notes = Mutex::new(vec![("draw".to_owned(), None)]);
+        let _busy = notes.lock().unwrap();
+        assert!(tail_notes(&notes).is_none());
+        let pipelines = Mutex::new(Vec::<std::sync::Arc<str>>::new());
+        let _busy = pipelines.lock().unwrap();
+        assert_eq!(describe_pipelines(try_snapshot(&pipelines, Clone::clone).as_deref()), "unavailable");
+        let busy_line = LINE.lock().unwrap();
+        assert!(line_snapshot(3).is_none());
+        drop(busy_line);
+        let _busy_trail = TRAIL.lock().unwrap();
+        assert!(removal_context().contains("trail unavailable"));
     }
 }

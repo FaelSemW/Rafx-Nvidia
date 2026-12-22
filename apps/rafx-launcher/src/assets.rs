@@ -19,3 +19,4 @@ pub const ICON: &[u8] = include_bytes!("../assets/kuromi/kuromi_256.png");
 
 pub const QUICKSAND: &[u8] = include_bytes!("../assets/fonts/Quicksand.ttf");
 pub const CHERRY_BOMB: &[u8] = include_bytes!("../assets/fonts/CherryBombOne-Regular.ttf");
+pub const XBOX_CHIME_WAV: &[u8] = include_bytes!("../../../crates/rafx-gpu/src/overlay/assets/xbox_chime.wav");

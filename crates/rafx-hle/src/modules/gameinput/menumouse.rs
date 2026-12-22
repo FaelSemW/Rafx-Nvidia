@@ -261,6 +261,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 if size.is_some() {
                     place(norm);
                 }
+                super::note_input(super::LastInput::KeyboardMouse);
                 set_map_cursor_active(true);
                 let step = ui.lmb.moved(at, norm).or_else(|| ui.mmb.moved(at, norm));
                 if let Some(((dx, dy), prev)) = step {
@@ -275,6 +276,9 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                     }
                 }
             } else if size.is_some() {
+                if ui.note_move_xy(at.0, at.1) {
+                    super::note_input(super::LastInput::KeyboardMouse);
+                }
                 place(norm);
             }
         }

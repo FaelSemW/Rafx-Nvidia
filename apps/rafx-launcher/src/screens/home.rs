@@ -4,8 +4,8 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use crate::app::{GameState, RafxApp};
-use crate::i18n::tr;
-use crate::settings::{Console, InputKind, Language};
+use crate::i18n::{tf, tr};
+use crate::settings::{Console, InputKind};
 use crate::theme::{self, body};
 
 pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
@@ -36,8 +36,8 @@ fn seg_row<T: PartialEq + Copy>(
     let mut changed = false;
     for chunk in options.chunks(3) {
         ui.horizontal(|ui| {
-            let gaps = 8.0 * (chunk.len().saturating_sub(1)) as f32;
-            let width = (ui.available_width() - gaps) / chunk.len() as f32;
+            let gaps = ui.spacing().item_spacing.x * (chunk.len().saturating_sub(1)) as f32;
+            let width = ((ui.available_width() - gaps) / chunk.len() as f32).max(40.0);
             for &(option, text) in chunk {
                 if theme::segment(ui, text, *value == option, width).clicked() {
                     *value = option;
@@ -64,11 +64,17 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
                     app.settings.console = Console::SeriesS;
                     app.settings.start.series_s();
                     app.settings.save();
+                    app.sync_start_to_ini();
                 }
                 if theme::pill(ui, tr(lang, "Series X padrão", "Series X default"), false).clicked() {
                     app.settings.console = Console::SeriesX;
                     app.settings.start.series_x();
+                    let rec = crate::settings::recommended_stream_budget(Console::SeriesX, app.system.vram_mb());
+                    if rec > 0 {
+                        app.settings.start.stream_budget = rec;
+                    }
                     app.settings.save();
+                    app.sync_start_to_ini();
                 }
             });
         });
@@ -117,6 +123,25 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
                 ],
                 &mut app.settings.start.resolution,
             );
+            cols[0].horizontal(|ui| {
+                ui.label(RichText::new("16:10 (Any-Res):").size(11.0).color(theme::MUTED));
+                let picked_16_10 = if app.settings.start.resolution.is_16_10() {
+                    app.settings.start.resolution.label(lang)
+                } else {
+                    "-"
+                };
+                egui::ComboBox::from_id_salt("home_res_16_10")
+                    .selected_text(picked_16_10)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for res in Resolution::WIDESCREEN_16_10 {
+                            changed |= ui
+                                .selectable_value(&mut app.settings.start.resolution, res, res.label(lang))
+                                .changed();
+                        }
+                    });
+            });
+            cols[0].add_space(6.0);
             changed |= seg_row(
                 &mut cols[0],
                 "Upscaler",
@@ -125,7 +150,7 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
                     (Upscaler::Off, tr(lang, "Desligado", "Off")),
                     (Upscaler::Dlss, "DLSS"),
                     (Upscaler::Fsr, "FSR"),
-                    (Upscaler::Ditto, "DittoSR"),
+                    (Upscaler::Xess, "XeSS"),
                 ],
                 &mut app.settings.start.upscaler,
             );
@@ -135,6 +160,7 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
                 &[
                     (UpscalerScale::Auto, "Auto"),
                     (UpscalerScale::Native, tr(lang, "Nativo", "Native")),
+                    (UpscalerScale::UltraQuality, tr(lang, "Ultra qualidade", "Ultra quality")),
                     (UpscalerScale::Quality, tr(lang, "Qualidade", "Quality")),
                     (UpscalerScale::Balanced, tr(lang, "Equilibrado", "Balanced")),
                     (UpscalerScale::Performance, tr(lang, "Desempenho", "Performance")),
@@ -145,26 +171,64 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
             let budgets: Vec<(u32, &str)> = crate::settings::STREAM_BUDGETS
                 .iter()
                 .copied()
-                .zip([default_label, "1500", "2000", "2500", "3000"])
+                .zip([default_label, "1500", "1800", "2000", "2250", "2500", "3000"])
                 .collect();
             changed |= seg_row(&mut cols[1], "Stream budget (MB)", &budgets, &mut app.settings.start.stream_budget);
             cols[1].label(
                 RichText::new(tr(
                     lang,
-                    "Menos MB = menos VRAM; 2500 é o recomendado para 8-12 GB.",
-                    "Lower MB = less VRAM; 2500 is recommended for 8–12 GB.",
+                    "Menos MB = menos VRAM; 1800–2250 para 8 GB, 2500 para 10–12 GB.",
+                    "Lower MB = less VRAM; 1800–2250 for 8 GB, 2500 for 10–12 GB.",
                 ))
                 .size(10.0)
                 .color(theme::FAINT),
             );
+            if let Some(rec) = crate::settings::vram_budget_warning(
+                app.settings.console,
+                app.system.vram_mb(),
+                app.settings.start.stream_budget,
+            ) {
+                cols[1].horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "GPU ~8 GB: Padrão/3000 MB podem exceder ~6,4 GiB de VRAM.",
+                            "~8 GB GPU: Default/3000 MB can exceed the ~6.4 GiB VRAM budget.",
+                        ))
+                        .size(10.0)
+                        .color(theme::GOLD),
+                    );
+                    let rec_s = rec.to_string();
+                    let btn = tf(lang, "Use {0} MB", &[&rec_s]);
+                    if ui.small_button(btn).clicked() {
+                        app.settings.start.stream_budget = rec;
+                        changed = true;
+                    }
+                });
+            }
         });
         if changed {
             app.settings.save();
+            app.sync_start_to_ini();
+            if app.settings.start.upscaler == Upscaler::Xess
+                && !crate::deps::xess_present(app.settings.xess_dir.as_deref())
+                && app.dep_rx.is_none()
+            {
+                app.download_xess();
+                app.notify(
+                    tr(
+                        lang,
+                        "Baixando Intel XeSS v3.0.2 automaticamente...",
+                        "Downloading Intel XeSS v3.0.2 automatically...",
+                    ),
+                    false,
+                );
+            }
         }
     });
 }
 
-fn hero(app: &RafxApp, ui: &mut egui::Ui) {
+fn hero(app: &mut RafxApp, ui: &mut egui::Ui) {
     let lang = app.settings.language;
     let height = 152.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -216,6 +280,27 @@ fn hero(app: &RafxApp, ui: &mut egui::Ui) {
     painter.rect_filled(chip, CornerRadius::same(9), theme::alpha(status.1, 26));
     painter.rect_stroke(chip, CornerRadius::same(9), Stroke::new(1.0, theme::alpha(status.1, 90)), StrokeKind::Inside);
     painter.galley(chip.min + vec2(10.0, 4.0), galley, status.1);
+
+    if let Some(rel) = &app.available_update {
+        let upd_text = format!("v{} {} ->", rel.version, tr(lang, "disponível", "available"));
+        let u_galley = painter.layout_no_wrap(upd_text, body(11.5), theme::GOLD);
+        let u_rect = egui::Rect::from_min_size(
+            pos2(chip.right() + 10.0, chip.top()),
+            u_galley.size() + vec2(20.0, 8.0),
+        );
+        let u_resp = ui.interact(u_rect, ui.scope_id().with("hero_upd_btn"), Sense::click());
+        let bg_alpha = if u_resp.hovered() { 48 } else { 28 };
+        painter.rect_filled(u_rect, CornerRadius::same(9), theme::alpha(theme::GOLD, bg_alpha));
+        painter.rect_stroke(u_rect, CornerRadius::same(9), Stroke::new(1.0, theme::alpha(theme::GOLD, 110)), StrokeKind::Inside);
+        painter.galley(u_rect.min + vec2(10.0, 4.0), u_galley, theme::GOLD);
+        if u_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if u_resp.clicked() {
+            app.screen = crate::app::Screen::Settings;
+            app.settings_tab = crate::screens::settings::SettingsTab::Launcher;
+        }
+    }
 }
 
 fn game_card(app: &mut RafxApp, ui: &mut egui::Ui) {
@@ -288,7 +373,7 @@ fn quick_card(app: &mut RafxApp, ui: &mut egui::Ui) {
         theme::card_title(ui, tr(lang, "Como você joga", "How you play"));
         theme::section(ui, "Console");
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 8.0) / 2.0;
+            let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(60.0);
             if theme::segment(ui, "Series S", app.settings.console == Console::SeriesS, width).clicked() {
                 app.settings.console = Console::SeriesS;
                 app.settings.save();
@@ -301,20 +386,23 @@ fn quick_card(app: &mut RafxApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         theme::section(ui, tr(lang, "Entrada", "Input"));
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 16.0) / 3.0;
+            let gaps = ui.spacing().item_spacing.x * 3.0;
+            let width = ((ui.available_width() - gaps) / 4.0).max(52.0);
             for (kind, label) in [
-                (InputKind::Controller, tr(lang, "Controle", "Controller")),
-                (InputKind::Keyboard, tr(lang, "Teclado", "Keyboard")),
+                (InputKind::Auto, "Auto"),
+                (InputKind::Controller, tr(lang, "Controle", "Xbox")),
+                (InputKind::Keyboard, tr(lang, "Teclado", "M&K")),
                 (InputKind::PlayStation, "PS5"),
             ] {
                 if theme::segment(ui, label, app.settings.input == kind, width).clicked() {
                     app.settings.input = kind;
                     app.settings.save();
+                    app.sync_start_to_ini();
                 }
             }
         });
         ui.add_space(6.0);
-        ui.label(RichText::new(app.settings.input.label(lang)).size(11.0).color(theme::FAINT));
+        ui.label(RichText::new(app.settings.input.hint(lang)).size(11.0).color(theme::FAINT));
         let vram = app.system.vram_mb();
         if vram >= 1024 {
             let recommended = if vram <= 10 * 1024 { Console::SeriesS } else { Console::SeriesX };
@@ -323,11 +411,13 @@ fn quick_card(app: &mut RafxApp, ui: &mut egui::Ui) {
                 Console::SeriesX => "Series X",
             };
             let gb = vram as f64 / 1024.0;
+            let gb_s = format!("{gb:.0}");
             ui.label(
-                RichText::new(match lang {
-                    Language::Pt => format!("Com {gb:.0} GB de VRAM o recomendado é o perfil {profile}."),
-                    Language::En => format!("With {gb:.0} GB of VRAM, the {profile} profile is recommended."),
-                })
+                RichText::new(tf(
+                    lang,
+                    "With {0} GB of VRAM, the {1} profile is recommended.",
+                    &[&gb_s, profile],
+                ))
                 .size(10.0)
                 .color(theme::FAINT),
             );
@@ -377,10 +467,7 @@ fn gpu_card(app: &mut RafxApp, ui: &mut egui::Ui) {
                 let vendor = app.system.vendor().label(lang);
                 theme::chip(
                     ui,
-                    &match lang {
-                        Language::Pt => format!("{vendor} detectada"),
-                        Language::En => format!("{vendor} detected"),
-                    },
+                    &tf(lang, "{0} detected", &[vendor]),
                     theme::MINT,
                 );
             });
@@ -418,11 +505,9 @@ fn nvidia_body(app: &mut RafxApp, ui: &mut egui::Ui) {
     });
     ui.add_space(4.0);
     let recommended = if app.system.vram_mb() > 0 && app.system.vram_mb() <= 10 * 1024 { 1024 } else { 2048 };
+    let rec_mb = recommended.to_string();
     ui.label(
-        RichText::new(match lang {
-            Language::Pt => format!("Recomendado para a sua VRAM: {recommended} MB."),
-            Language::En => format!("Recommended for your VRAM: {recommended} MB."),
-        })
+        RichText::new(tf(lang, "Recommended for your VRAM: {0} MB.", &[&rec_mb]))
         .size(10.5)
         .color(theme::FAINT),
     );
@@ -465,6 +550,58 @@ fn nvidia_body(app: &mut RafxApp, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if app.dep_rx.is_none() && theme::pill(ui, tr(lang, "Baixar DLSS", "Download DLSS"), false).clicked() {
                 app.download_dlss();
+            }
+        });
+    });
+    let xess_ok = crate::deps::xess_present(app.settings.xess_dir.as_deref());
+    let xess_fg_ok = crate::deps::xess_fg_present(app.settings.xess_dir.as_deref());
+    ui.horizontal(|ui| {
+        theme::status_dot(
+            ui,
+            if xess_fg_ok {
+                theme::MINT
+            } else if xess_ok {
+                theme::GOLD
+            } else {
+                theme::FAINT
+            },
+            if xess_fg_ok {
+                tr(lang, "XeSS 3.0.2 (SR + FG) instalado", "XeSS 3.0.2 (SR + FG) installed")
+            } else if xess_ok {
+                tr(lang, "XeSS SR instalado (FG ausente)", "XeSS SR installed (FG missing)")
+            } else {
+                tr(lang, "XeSS (libxess.dll ausente)", "XeSS (libxess.dll missing)")
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if app.dep_rx.is_none()
+                && theme::pill(
+                    ui,
+                    if xess_fg_ok {
+                        tr(lang, "Reinstalar XeSS", "Reinstall XeSS")
+                    } else {
+                        tr(lang, "Baixar XeSS", "Download XeSS")
+                    },
+                    false,
+                )
+                .clicked()
+            {
+                app.download_xess();
+            }
+            if theme::pill(ui, tr(lang, "Pasta...", "Folder..."), false).clicked() {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title(tr(lang, "Selecione a pasta com libxess.dll", "Select folder with libxess.dll"))
+                    .pick_folder()
+                {
+                    app.settings.xess_dir = Some(dir);
+                    app.settings.save();
+                }
+            }
+            if theme::pill(ui, tr(lang, "Abrir pasta", "Open folder"), false).clicked() {
+                let target = crate::deps::xess_dir(app.settings.xess_dir.as_deref())
+                    .unwrap_or_else(crate::deps::xess_default_dir);
+                let _ = std::fs::create_dir_all(&target);
+                app.open_folder(&target);
             }
         });
     });

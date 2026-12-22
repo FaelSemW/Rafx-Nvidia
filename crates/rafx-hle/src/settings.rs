@@ -23,7 +23,8 @@
 //! the menu (`rafx_game::settings::Setting::at_launch`).
 
 mod file;
-mod menu;
+pub(crate) mod menu;
+mod panels;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -230,7 +231,24 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::Hdr => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::HdrPaperWhite => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (80..=500).contains(n))
+            .map(f64::from),
+        Target::StickSensitivity(_) => parse_scale_env(&text, 0.25, 2.00),
+        Target::StickCurve(_) => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "linear" => Some(0.0),
+            "1" | "quadratic" => Some(1.0),
+            _ => None,
+        },
+        Target::RayReconstruction | Target::ScreenEffect(_) => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -246,6 +264,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::PanelScale => parse_scale_env(&text, 0.50, 1.75),
+        Target::PerfAlerts => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" => Some(0.0),
+            "1" | "auto" => Some(1.0),
+            "2" | "always" => Some(2.0),
+            _ => None,
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -292,8 +317,25 @@ fn ours(target: Target, value: Option<f64>) {
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => rafx_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => rafx_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => rafx_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::StickSensitivity(stick) => {
+            crate::modules::gameinput::sticks::set_sensitivity(stick, value.unwrap_or(1.0));
+        }
+        Target::StickCurve(stick) => {
+            crate::modules::gameinput::sticks::set_quadratic(stick, value.is_some_and(|v| v >= 0.5));
+        }
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::PanelScale => {
+            let pct = value
+                .map(|v| (v * 100.0).round() as u32)
+                .unwrap_or_else(panels::default_panel_scale);
+            rafx_gpu::overlay::set_panel_scale(pct);
+        }
+        Target::PerfAlerts => {
+            let idx = value.map_or(1, |v| v.round() as usize);
+            rafx_gpu::overlay::perf::set_alerts(rafx_gpu::overlay::perf::AlertMode::from_index(idx));
+        }
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -313,9 +355,14 @@ fn ours_status(target: Target) -> String {
         Target::Hdr => rafx_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
-        Target::FirstPerson
+        Target::HdrPaperWhite
+        | Target::StickSensitivity(_)
+        | Target::StickCurve(_)
+        | Target::FirstPerson
         | Target::ScreenEffect(_)
         | Target::DrawScale
+        | Target::PanelScale
+        | Target::PerfAlerts
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -409,6 +456,7 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    panels::init_for(&path);
     for o in &mut opts {
         o.running = o.wanted;
         ours(o.def.target, o.written());
@@ -643,9 +691,14 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::StickSensitivity(_)
+            | Target::StickCurve(_)
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::PanelScale
+            | Target::PerfAlerts => None,
         }
     }
 }
@@ -678,9 +731,14 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::StickSensitivity(_)
+            | Target::StickCurve(_)
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::PanelScale
+            | Target::PerfAlerts => {}
         }
     }
 }
@@ -1210,19 +1268,22 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(CONFIRM);
         press(RIGHT);
-        press(CONFIRM);
         assert!(rafx_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, on);
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = on"));
 
-        press(CONFIRM);
         press(LEFT);
-        press(CONFIRM);
         assert!(!rafx_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, off);
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = off"));
+
+        press(CONFIRM);
+        assert!(rafx_gpu::rr::asked());
+        assert_eq!(state().as_ref().unwrap().opts[0].running, on);
+        press(CONFIRM);
+        assert!(!rafx_gpu::rr::asked());
+        assert_eq!(state().as_ref().unwrap().opts[0].running, off);
 
         press(TOGGLE);
         *state() = None;

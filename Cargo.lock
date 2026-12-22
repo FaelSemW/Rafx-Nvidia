@@ -3010,6 +3010,7 @@ dependencies = [
 name = "rafx-gpu"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "blake3",
  "cc",
@@ -3047,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "rafx-launcher"
-version = "0.1.0"
+version = "1.2.5"
 dependencies = [
  "eframe",
  "image",
