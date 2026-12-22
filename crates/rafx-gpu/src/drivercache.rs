@@ -1,21 +1,55 @@
 //! Trims cold NVIDIA DXCache mappings from the Windows working set.
 
-use std::sync::Once;
+use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
-/// Looks for views, then the thread ends.
+/// Looks in non-adaptive modes (`report` and explicit numeric intervals).
 const LOOKS: u32 = 5;
+const INITIAL_TRIM_DELAY_SECS: u64 = 4;
+const BURST_TRIM_SECS: u64 = 8;
+const STEADY_TRIM_SECS: u64 = 60;
+const BURST_WINDOW_SECS: u64 = 75;
+/// Re-trim already-seen DXCache mappings when free physical RAM falls under 6 GiB
+/// so newly faulted pages in existing `.nvph` views are evicted promptly.
+const RETRIM_PHYS_THRESHOLD_BYTES: u64 = 6 << 30;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
-/// Seconds between looks and whether views are taken out; `None` off.
-fn switch() -> Option<(u64, bool)> {
-    let v = std::env::var("RAFX_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
-    match v.trim() {
-        "report" => Some((60, false)),
-        "1" => Some((60, true)),
-        s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Config {
+    every_secs: u64,
+    trim: bool,
+    adaptive: bool,
+}
+
+static WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Whether free physical RAM is low enough to re-trim all DXCache views.
+fn low_ram_retrim_needed() -> bool {
+    crate::host::available_physical_ram().is_some_and(|phys| phys < RETRIM_PHYS_THRESHOLD_BYTES)
+}
+
+fn parse_switch(raw: Option<&str>) -> Option<Config> {
+    let v = raw.unwrap_or("1").trim();
+    match v {
+        "report" => Some(Config { every_secs: 60, trim: false, adaptive: false }),
+        "1" => Some(Config {
+            every_secs: INITIAL_TRIM_DELAY_SECS,
+            trim: true,
+            adaptive: true,
+        }),
+        s => s
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n >= 2)
+            .map(|n| Config { every_secs: n, trim: true, adaptive: false }),
     }
+}
+
+/// Seconds between looks and whether views are taken out; `None` off.
+fn switch() -> Option<Config> {
+    let v = std::env::var("RAFX_DRIVER_CACHE_TRIM").ok();
+    parse_switch(v.as_deref())
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
@@ -24,20 +58,30 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
-/// Called from periodic host maintenance. Scans and trims on its own worker.
+/// Called from periodic host maintenance or pipeline workers. Scans and trims
+/// on its own background worker.
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        let Some((every, trim)) = switch() else {
+        let Some(cfg) = switch() else {
             return;
         };
         if let Err(error) = std::thread::Builder::new()
             .name("rafx-driver-cache".into())
-            .spawn(move || run(every, trim))
+            .spawn(move || run(cfg))
         {
             tracing::warn!(%error, "could not start the driver cache trimmer");
         }
     });
+}
+
+/// Wakes the DXCache trimmer immediately when pipeline memory headroom is tight.
+pub(crate) fn wake() {
+    start();
+    let (lock, cond) = &WAKE;
+    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    cond.notify_all();
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -47,7 +91,41 @@ struct CacheView {
     path: String,
 }
 
-fn run(every: u64, trim: bool) {
+fn wait_for_next_look(last_seq: &mut u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (lock, cond) = &WAKE;
+    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if *seq != *last_seq {
+            *last_seq = *seq;
+            return true;
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        seq = cond.wait_timeout(seq, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+fn next_interval_secs(cfg: Config, elapsed_secs: u64, low_ram: bool) -> u64 {
+    if !cfg.adaptive {
+        return cfg.every_secs;
+    }
+    if low_ram || elapsed_secs < BURST_WINDOW_SECS || crate::pipeline::bulk_building() {
+        BURST_TRIM_SECS
+    } else {
+        STEADY_TRIM_SECS
+    }
+}
+
+fn should_retrim_all(cfg: Config, low_ram: bool) -> bool {
+    cfg.trim && (low_ram || (cfg.adaptive && crate::pipeline::bulk_building()))
+}
+
+fn run(cfg: Config) {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
     };
@@ -57,61 +135,83 @@ fn run(every: u64, trim: bool) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
+    let started = Instant::now();
     let mut done: Vec<CacheView> = Vec::new();
-    for look in 1..=LOOKS {
-        std::thread::sleep(Duration::from_secs(every));
+    let mut look: u32 = 0;
+    let mut wait_secs = cfg.every_secs;
+    let mut wake_seq = {
+        let (lock, _) = &WAKE;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    loop {
+        if !cfg.adaptive && look >= LOOKS {
+            break;
+        }
+        let woken = wait_for_next_look(&mut wake_seq, Duration::from_secs(wait_secs));
+        look = look.saturating_add(1);
         let t0 = Instant::now();
         let views = find();
         done.retain(|view| views.contains(view));
         let mapped: u64 = views.iter().map(|v| v.len as u64).sum();
+        let low_ram = low_ram_retrim_needed();
+        let retrim_all = should_retrim_all(cfg, low_ram);
         let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
+        let targets: Vec<_> = if retrim_all { views.iter().collect() } else { fresh.clone() };
         // `resident()` issues hundreds of `K32QueryWorkingSetEx` syscalls across
         // gigabytes of DXCache mappings, holding the process working-set lock
         // for ~15-19 seconds per look. Only query working-set residency in
         // diagnostic `report` mode where no trimming occurs.
-        let back: u64 = if !trim {
+        let back: u64 = if !cfg.trim {
             done.iter().map(|v| resident(v.base, v.len)).sum()
         } else {
             0
         };
-        let before: u64 = if !trim {
+        let before: u64 = if !cfg.trim {
             fresh.iter().map(|v| resident(v.base, v.len)).sum()
         } else {
             0
         };
         let mut skipped = 0;
-        if trim && !fresh.is_empty() {
-            for &view in &fresh {
+        if cfg.trim && !targets.is_empty() {
+            for &view in &targets {
                 let missed = take_out(view);
                 skipped += missed;
-                if missed == 0 {
+                if missed == 0 && !done.contains(view) {
                     done.push(view.clone());
                 }
             }
         }
         let mb = |b: u64| b >> 20;
-        tracing::info!(
-            "driver shader cache (RAFX_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
-             {}; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
-            views.len(),
-            mb(mapped),
-            fresh.len(),
-            if trim {
-                if fresh.is_empty() {
-                    "already trimmed".to_owned()
+        let has_work = !targets.is_empty();
+        if !cfg.adaptive || look <= LOOKS || has_work || woken || low_ram {
+            let total_looks = if cfg.adaptive { "adaptive".to_owned() } else { LOOKS.to_string() };
+            tracing::info!(
+                "driver shader cache (RAFX_DRIVER_CACHE_TRIM), look {look} of {total_looks}: {} views of {} MB mapped; \
+                 new views {} ({} trimmed){}; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
+                views.len(),
+                mb(mapped),
+                fresh.len(),
+                targets.len(),
+                if cfg.trim {
+                    if targets.is_empty() {
+                        " already trimmed".to_owned()
+                    } else if retrim_all && fresh.is_empty() {
+                        " re-trimmed from working set".to_owned()
+                    } else {
+                        " trimmed from working set".to_owned()
+                    }
                 } else {
-                    "trimmed from working set".to_owned()
-                }
-            } else {
-                format!(
-                    "with {} MB in the working set (report: left in); earlier views {} MB resident",
-                    mb(before),
-                    mb(back),
-                )
-            },
-            skipped,
-            t0.elapsed().as_millis(),
-        );
+                    format!(
+                        " with {} MB in the working set (report: left in); earlier views {} MB resident",
+                        mb(before),
+                        mb(back),
+                    )
+                },
+                skipped,
+                t0.elapsed().as_millis(),
+            );
+        }
+        wait_secs = next_interval_secs(cfg, started.elapsed().as_secs(), low_ram);
     }
 }
 
@@ -329,5 +429,34 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
+    }
+
+    #[test]
+    fn adaptive_switch_and_retrim_policy() {
+        let default_cfg = parse_switch(None).unwrap();
+        assert_eq!(default_cfg, Config {
+            every_secs: INITIAL_TRIM_DELAY_SECS,
+            trim: true,
+            adaptive: true,
+        });
+        assert_eq!(
+            parse_switch(Some("report")).unwrap(),
+            Config { every_secs: 60, trim: false, adaptive: false }
+        );
+        assert_eq!(
+            parse_switch(Some("15")).unwrap(),
+            Config { every_secs: 15, trim: true, adaptive: false }
+        );
+        assert_eq!(parse_switch(Some("0")), None);
+
+        assert_eq!(next_interval_secs(default_cfg, 10, false), BURST_TRIM_SECS);
+        assert_eq!(next_interval_secs(default_cfg, BURST_WINDOW_SECS + 5, false), STEADY_TRIM_SECS);
+        assert_eq!(next_interval_secs(default_cfg, BURST_WINDOW_SECS + 5, true), BURST_TRIM_SECS);
+
+        assert!(!should_retrim_all(
+            Config { every_secs: 60, trim: false, adaptive: false },
+            true,
+        ));
+        assert!(should_retrim_all(default_cfg, true));
     }
 }

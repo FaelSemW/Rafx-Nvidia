@@ -1070,6 +1070,11 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Whether bulk pipeline pre-warming/compilation is currently active (`make::bulk_building`).
+pub(crate) fn bulk_building() -> bool {
+    make::bulk_building()
+}
+
 /// Guard keeping world-load pipeline retention active across `frame_render_phases_create`.
 pub use make::WorldLoadGuard;
 

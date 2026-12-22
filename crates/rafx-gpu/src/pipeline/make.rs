@@ -63,6 +63,8 @@ pub(crate) struct Pending {
     keep_warm: AtomicBool,
     /// Explicitly seen as drawn in a prior run (`drawn-pipelines.txt`).
     keep_drawn: AtomicBool,
+    /// Queued while loading world render phases (`frame_render_phases_create`).
+    keep_world_load: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -87,6 +89,7 @@ impl Pending {
             base: None,
             keep_warm: AtomicBool::new(false),
             keep_drawn: AtomicBool::new(false),
+            keep_world_load: AtomicBool::new(false),
         }
     }
 
@@ -107,15 +110,21 @@ impl Pending {
             base: Some(base.clone()),
             keep_warm: AtomicBool::new(false),
             keep_drawn: AtomicBool::new(false),
+            keep_world_load: AtomicBool::new(false),
         }
     }
 
     /// Whether this non-compute pipeline should instantiate and retain its host
     /// pipeline during pre-warming without releasing it unasked.
     fn wants_keep(&self) -> bool {
-        !self.computes()
-            && self.keep_warm.load(Ordering::Acquire)
-            && headroom_allows_keep(self.keep_drawn.load(Ordering::Relaxed))
+        if self.computes() || !self.keep_warm.load(Ordering::Acquire) {
+            return false;
+        }
+        let drawn = self.keep_drawn.load(Ordering::Relaxed);
+        if !drawn && !speculative_allows_keep(self.keep_world_load.load(Ordering::Relaxed)) {
+            return false;
+        }
+        headroom_allows_keep(drawn)
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -200,13 +209,21 @@ impl Pending {
             notify_done();
             return;
         };
+        let mut reserved_speculative = false;
         let compute = made.is_some() && self.computes();
         let (keep, prewarmed) = if made.is_none() || compute {
             (true, false)
         } else {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            let keep = asked || self.wants_keep();
+            let drawn = self.keep_drawn.load(Ordering::Relaxed);
+            let world_load = self.keep_world_load.load(Ordering::Relaxed);
+            let keep = asked
+                || (self.wants_keep()
+                    && (drawn || {
+                        reserved_speculative = try_reserve_speculative(world_load);
+                        reserved_speculative
+                    }));
             if !keep {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -221,8 +238,12 @@ impl Pending {
             } else {
                 &KEPT_FOR_DRAWS
             };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let stored_host = made.is_some();
+            if self.made.set(made).is_ok() {
+                kept.fetch_add(u64::from(stored_host), Ordering::Relaxed);
+            } else if reserved_speculative {
+                KEPT_SPECULATIVE.fetch_sub(1, Ordering::Relaxed);
+            }
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -867,8 +888,63 @@ fn should_keep_graphics_for(mode: KeepGraphics, graphics: Option<&GraphicsState>
     }
 }
 
-const KEEP_MIN_HEADROOM_BYTES: u64 = 3 << 30;
-const KEEP_DRAWN_MIN_BYTES: u64 = 2 << 30;
+/// Speculative pre-warm (`DepthGbuffer` / `world_load`) requires at least
+/// 6 GiB of free commit and physical RAM so warm PSO loading never nears low-RAM watchdogs.
+const KEEP_MIN_HEADROOM_BYTES: u64 = 6 << 30;
+/// Previously-drawn pipeline retention requires at least 4 GiB free commit and physical RAM.
+const KEEP_DRAWN_MIN_BYTES: u64 = 4 << 30;
+const HEADROOM_SAMPLE_MS: u64 = 25;
+/// Bound speculative (non-drawn) live PSO retention so listed G-buffer/world-load
+/// batches do not pin 10+ GiB in driver memory; `listed` gets 1,024 and `world_load`
+/// expands up to 2,560 total.
+const MAX_SPECULATIVE_LISTED: u64 = 1_024;
+const MAX_SPECULATIVE_TOTAL: u64 = 2_560;
+static KEPT_SPECULATIVE: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    (EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+fn refresh_due(last_ms: &AtomicU64, interval_ms: u64) -> bool {
+    let now = monotonic_ms();
+    let prev = last_ms.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < interval_ms {
+        return false;
+    }
+    last_ms
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+fn speculative_limit(world_load: bool) -> u64 {
+    if world_load { MAX_SPECULATIVE_TOTAL } else { MAX_SPECULATIVE_LISTED }
+}
+
+fn speculative_allows_keep_at(kept: u64, world_load: bool) -> bool {
+    kept < speculative_limit(world_load)
+}
+
+fn speculative_allows_keep(world_load: bool) -> bool {
+    speculative_allows_keep_at(KEPT_SPECULATIVE.load(Ordering::Relaxed), world_load)
+}
+
+fn try_reserve_speculative(world_load: bool) -> bool {
+    let limit = speculative_limit(world_load);
+    let mut cur = KEPT_SPECULATIVE.load(Ordering::Relaxed);
+    while cur < limit {
+        match KEPT_SPECULATIVE.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
 
 fn can_keep_warm_for_headroom(drawn: bool, mem: Option<(u64, u64)>) -> bool {
     let min = if drawn { KEEP_DRAWN_MIN_BYTES } else { KEEP_MIN_HEADROOM_BYTES };
@@ -881,23 +957,37 @@ fn can_keep_warm_for_headroom(drawn: bool, mem: Option<(u64, u64)>) -> bool {
 fn headroom_allows_keep(drawn: bool) -> bool {
     // Bit 0: pre-warm retention (`world_load` / `depth` / `all`), Bit 1: previously drawn.
     static ROOM_BITS: AtomicU8 = AtomicU8::new(0b11);
-    static SAMPLES: AtomicU64 = AtomicU64::new(0);
-    if SAMPLES.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
+    static LAST_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+    if refresh_due(&LAST_SAMPLE_MS, HEADROOM_SAMPLE_MS) {
         let mem = avail_memory_headroom();
         let bits = u8::from(can_keep_warm_for_headroom(false, mem))
             | (u8::from(can_keep_warm_for_headroom(true, mem)) << 1);
         ROOM_BITS.store(bits, Ordering::Relaxed);
+        if bits & 1 == 0 {
+            crate::drivercache::wake();
+        }
     }
     let bit = if drawn { 1 } else { 0 };
     (ROOM_BITS.load(Ordering::Relaxed) & (1 << bit)) != 0
 }
 
 static DRAWN_KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+static QUAD_KEYS: OnceLock<HashSet<String>> = OnceLock::new();
 
 fn drawn_keys() -> &'static HashSet<String> {
     DRAWN_KEYS.get_or_init(|| {
         if keep_drawn_pipelines() {
             super::created::drawn()
+        } else {
+            HashSet::new()
+        }
+    })
+}
+
+fn quad_keys() -> &'static HashSet<String> {
+    QUAD_KEYS.get_or_init(|| {
+        if keep_drawn_pipelines() {
+            super::created::quads()
         } else {
             HashSet::new()
         }
@@ -966,6 +1056,9 @@ fn apply_retention_policy(p: &Arc<Pending>, world_load: bool, drawn: bool) {
     if drawn {
         p.keep_drawn.store(true, Ordering::Relaxed);
     }
+    if world_load {
+        p.keep_world_load.store(true, Ordering::Relaxed);
+    }
     p.keep_warm.store(true, Ordering::Release);
 }
 
@@ -1033,8 +1126,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         queue(&p);
         if quad_prewarm_enabled() && p.graphics_state().is_some_and(matches_quad_target_set) {
             let quad = shared(Pending::quad_of(&p));
-            let q_drawn = keep_drawn_pipelines() && (drawn || drawn_keys().contains(quad.key()));
-            apply_retention_policy(&quad, world_load || p.keep_warm.load(Ordering::Acquire), q_drawn);
+            let q_drawn = keep_drawn_pipelines()
+                && (quad_keys().contains(p.key()) || drawn_keys().contains(quad.key()));
+            apply_retention_policy(&quad, world_load, q_drawn);
             queue(&quad);
         }
     }
@@ -1095,8 +1189,8 @@ fn listed() {
             queued += 1;
             if variant {
                 let q = shared(Pending::quad_of(&p));
-                let q_drawn = p_drawn || drawn.contains(q.key());
-                apply_retention_policy(&q, p.keep_warm.load(Ordering::Acquire), q_drawn);
+                let q_drawn = with_variant.contains(p.key()) || drawn.contains(q.key());
+                apply_retention_policy(&q, false, q_drawn);
                 queue(&q);
                 variants += 1;
             }
@@ -1597,12 +1691,34 @@ fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
 }
 
-/// The commit/physical RAM headroom under which bulk compilation is throttled to
+/// The commit headroom under which bulk compilation is throttled to
 /// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`], and offline
 /// [`effective_compile_slots`]).
 const COMMIT_LOW_BYTES: u64 = 2 << 30;
+/// Free physical RAM threshold under which background workers throttle to 2.
+const PHYS_LOW_BYTES: u64 = 4 << 30;
+/// Critical free physical RAM threshold under which only worker 0 continues.
+const PHYS_CRITICAL_BYTES: u64 = 3 << 30;
+/// Target free physical RAM before throttled workers resume.
+const PHYS_RESUME_BYTES: u64 = 5 << 30;
 /// The workers that keep compiling while memory headroom is low.
 const THROTTLED_WORKERS: usize = 2;
+
+/// Returns the active background worker cap when commit or physical headroom
+/// is tight (`Some(1)` critical, `Some(2)` low), or `None` when healthy.
+fn allowed_workers_for(commit: u64, phys: u64) -> Option<usize> {
+    if phys < PHYS_CRITICAL_BYTES {
+        Some(1)
+    } else if commit < COMMIT_LOW_BYTES || phys < PHYS_LOW_BYTES {
+        Some(THROTTLED_WORKERS)
+    } else {
+        None
+    }
+}
+
+fn throttle_active() -> bool {
+    bulk_building() || WAITING.load(Ordering::Relaxed) >= 4
+}
 
 /// How many of `max_threads` offline compile threads (`rafx` `translate` /
 /// `prepare-shaders --pipelines`) may compile at once with
@@ -1617,46 +1733,58 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
     }
 }
 
-/// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
-/// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
-/// physical RAM drops below 2 GiB until both recover above 3 GiB (or bulk
-/// compilation ends), preventing OOM / pagefile thrashing without deadlocking
-/// popped jobs.
+/// Issue #129 / #239 / PR #209: during pipeline bursts, cap extra workers
+/// below 4 GiB free physical RAM (down to 1 worker below 3 GiB, or 2 workers
+/// under 2 GiB commit) until physical RAM recovers above 5 GiB and commit
+/// above 3 GiB, keeping the host well above low-RAM watchdogs. Worker 0
+/// never blocks so queues always drain.
 fn wait_for_commit_headroom(worker: usize) {
     const RESUME_BYTES: u64 = 3 << 30;
-    const SAMPLE_STRIDE: u64 = 8;
 
-    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
     static THROTTLED: AtomicBool = AtomicBool::new(false);
     static WARNED: AtomicBool = AtomicBool::new(false);
 
-    if worker < THROTTLED_WORKERS {
+    if worker == 0 {
         return;
     }
     let already = THROTTLED.load(Ordering::Relaxed);
-    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+    if !already && !refresh_due(&LAST_SAMPLE_MS, HEADROOM_SAMPLE_MS) {
         return;
     }
     let Some((mut commit, mut phys)) = avail_memory_headroom() else {
         return;
     };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
+    let Some(cap) = allowed_workers_for(commit, phys) else {
+        THROTTLED.store(false, Ordering::Relaxed);
+        return;
+    };
+    if !already && worker < cap {
         return;
     }
     THROTTLED.store(true, Ordering::Relaxed);
+    crate::drivercache::wake();
     if !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             avail_commit_mb = commit >> 20,
             avail_phys_mb = phys >> 20,
-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
+            worker_cap = cap,
+            "host pipeline workers: low Windows memory headroom; throttling background workers until memory drains"
         );
     }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
+    while (commit < RESUME_BYTES || phys < PHYS_RESUME_BYTES) && throttle_active() {
+        let cap_now = allowed_workers_for(commit, phys).unwrap_or(THROTTLED_WORKERS);
+        if worker < cap_now && phys >= PHYS_CRITICAL_BYTES {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
             Some((c, p)) => {
                 commit = c;
                 phys = p;
+                if phys < PHYS_LOW_BYTES {
+                    crate::drivercache::wake();
+                }
             }
             None => break,
         }
@@ -1670,7 +1798,7 @@ fn wait_for_commit_headroom(worker: usize) {
 /// starve or EcoQoS-throttle compilation; during gameplay they drop back to
 /// below-normal so stray compiles never preempt title render/audio threads.
 /// The blob writers follow it too (`super::blobs`).
-pub(super) fn bulk_building() -> bool {
+pub(crate) fn bulk_building() -> bool {
     HOLD.load(Ordering::Relaxed)
         || AT_PHASES.load(Ordering::Relaxed)
         || WORLD_LOAD_DEPTH.load(Ordering::Relaxed) > 0
@@ -1936,6 +2064,7 @@ fn sync_driver_compiler_priority(bulk: bool) {
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
+        crate::drivercache::start();
         let mut running = false;
         let (steady, while_held) = worker_count();
         for i in 0..while_held {
@@ -1958,7 +2087,8 @@ fn workers() -> bool {
                         sync_worker_priority(bulk, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
-                        } else {
+                        }
+                        if throttle_active() {
                             wait_for_commit_headroom(i);
                         }
                         let asked = Instant::now();
@@ -2070,11 +2200,22 @@ mod tests {
     #[test]
     fn prewarm_headroom_and_depth_gbuffer_policy() {
         assert!(can_keep_warm_for_headroom(false, None));
-        assert!(can_keep_warm_for_headroom(false, Some((4 * GIB, 4 * GIB))));
-        assert!(!can_keep_warm_for_headroom(false, Some((2 * GIB + (512 << 20), 4 * GIB))));
-        assert!(can_keep_warm_for_headroom(true, Some((2 * GIB + (512 << 20), 4 * GIB))));
-        assert!(!can_keep_warm_for_headroom(true, Some((GIB, 4 * GIB))));
-        assert!(!can_keep_warm_for_headroom(true, Some((4 * GIB, GIB))));
+        assert!(can_keep_warm_for_headroom(false, Some((7 * GIB, 7 * GIB))));
+        assert!(!can_keep_warm_for_headroom(false, Some((5 * GIB, 7 * GIB))));
+        assert!(!can_keep_warm_for_headroom(false, Some((7 * GIB, 5 * GIB))));
+        assert!(can_keep_warm_for_headroom(true, Some((5 * GIB, 5 * GIB))));
+        assert!(!can_keep_warm_for_headroom(true, Some((3 * GIB, 5 * GIB))));
+        assert!(!can_keep_warm_for_headroom(true, Some((5 * GIB, 3 * GIB))));
+
+        assert!(speculative_allows_keep_at(1023, false));
+        assert!(!speculative_allows_keep_at(1024, false));
+        assert!(speculative_allows_keep_at(1024, true));
+        assert!(!speculative_allows_keep_at(2560, true));
+
+        assert_eq!(allowed_workers_for(10 * GIB, 10 * GIB), None);
+        assert_eq!(allowed_workers_for(10 * GIB, 3 * GIB + (512 << 20)), Some(THROTTLED_WORKERS));
+        assert_eq!(allowed_workers_for(GIB, 10 * GIB), Some(THROTTLED_WORKERS));
+        assert_eq!(allowed_workers_for(10 * GIB, 2 * GIB + (512 << 20)), Some(1));
 
         let with_depth = |rts| {
             let mut state = GraphicsState::default();
