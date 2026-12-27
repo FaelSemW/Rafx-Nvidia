@@ -137,16 +137,17 @@ fn build_entry(s: &State, item: Item) -> Entry {
             let o = option(s, key).expect("option visible");
             let w = catalog::words(key);
             let ordered = catalog::order(o.def);
-            let raw_idx = s
-                .menu
-                .shown_index(item)
-                .unwrap_or_else(|| change::current_choice_idx(o));
+            let pending_idx = s.menu.shown_index(item);
+            let raw_idx = pending_idx.unwrap_or_else(|| change::current_choice_idx(o));
             let disabled = o.env.is_some() || catalog::kind(o.def) == catalog::Kind::Fixed;
             let text_val = o
                 .env
                 .as_ref()
                 .map(|(t, _)| catalog::choice(key, Box::leak(t.clone().into_boxed_str())).into_owned())
-                .unwrap_or_else(|| catalog::choice(key, o.def.choices[raw_idx].text).into_owned());
+                .unwrap_or_else(|| match (pending_idx, o.wanted) {
+                    (None, Some(super::super::PickValue::Custom(v))) => o.number(v),
+                    _ => catalog::choice(key, o.def.choices[raw_idx].text).into_owned(),
+                });
 
             let control = if disabled {
                 Control::Fixed(text_val)
@@ -210,9 +211,10 @@ fn build_inspector(s: &State, item: Item) -> Inspector {
         Item::Option(key) => {
             let o = option(s, key).expect("option visible");
             let w = catalog::words(key);
-            let current = match &o.env {
-                Some((t, _)) => t.clone(),
-                None => catalog::choice(key, o.def.choices[change::current_choice_idx(o)].text).into_owned(),
+            let current = match (&o.env, o.wanted) {
+                (Some((t, _)), _) => t.clone(),
+                (None, Some(super::super::PickValue::Custom(v))) => o.number(v),
+                _ => catalog::choice(key, o.def.choices[change::current_choice_idx(o)].text).into_owned(),
             };
             let default_value = match o.def.target.layer_default() {
                 Some(d) => d.to_owned(),

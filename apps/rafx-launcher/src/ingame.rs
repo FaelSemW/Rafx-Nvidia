@@ -294,6 +294,71 @@ pub struct SettingsIni {
     pub has_preset_backup: bool,
 }
 
+fn normalize_ini_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut sep = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if sep && !out.is_empty() {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            sep = false;
+        } else {
+            sep = true;
+        }
+    }
+    out
+}
+
+fn resolve_ini_key(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if let Some(m) = GAME_SETTINGS.iter().find(|m| m.key.eq_ignore_ascii_case(trimmed)) {
+        return Some(m.key);
+    }
+    let norm = normalize_ini_key(trimmed);
+    let aliased = match norm.as_str() {
+        "texture_distance_all" | "texture_distance_global" => Some("tex_lod_scale_global"),
+        "texture_distance_high_mat" | "texture_distance_mat_high" | "texture_distance_high_material" => {
+            Some("tex_lod_scale_mat_high")
+        }
+        "texture_distance_medium_mat"
+        | "texture_distance_med_mat"
+        | "texture_distance_mat_med"
+        | "texture_distance_medium_material" => Some("tex_lod_scale_mat_med"),
+        "texture_distance_low_mat" | "texture_distance_mat_low" | "texture_distance_low_material" => {
+            Some("tex_lod_scale_mat_low")
+        }
+        "texture_distance_buildings" => Some("tex_lod_scale_buildings"),
+        "texture_distance_objects" => Some("tex_lod_scale_objects"),
+        "texture_distance_hd_models" | "texture_distance_hd" => Some("tex_lod_scale_hd"),
+        "texture_distance_lone_hd" | "texture_distance_orphan_hd" => Some("tex_lod_scale_orphan_hd"),
+        "texture_distance_distant" | "texture_distance_lod" => Some("tex_lod_scale_lod"),
+        "texture_distance_far_1" | "texture_distance_slod1" => Some("tex_lod_scale_slod1"),
+        "texture_distance_far_2" | "texture_distance_slod2" => Some("tex_lod_scale_slod2"),
+        "texture_distance_far_3" | "texture_distance_slod3" => Some("tex_lod_scale_slod3"),
+        "texture_distance_far_4" | "texture_distance_slod4" => Some("tex_lod_scale_slod4"),
+        "object_detail_distance" => Some("lod_scale"),
+        "decoration_texture_shift" => Some("decoration_resolution_shift"),
+        "texture_upgrades_a_frame" => Some("max_tex_upgrades_per_frame"),
+        "texture_level_bias" => Some("manual_mip_bias"),
+        "people_texture_limit" | "people_max_texture_quality" => Some("ped_max_texture_quality"),
+        "people_props_texture_limit"
+        | "people_prop_texture_limit"
+        | "people_props_max_texture_quality" => Some("ped_prop_max_texture_quality"),
+        "vehicle_texture_limit" => Some("vehicle_max_texture_quality"),
+        "weapon_texture_limit" => Some("weapon_max_texture_quality"),
+        _ => None,
+    };
+    if aliased.is_some() {
+        return aliased;
+    }
+    GAME_SETTINGS
+        .iter()
+        .find(|m| normalize_ini_key(m.key) == norm || normalize_ini_key(m.label) == norm)
+        .map(|m| m.key)
+}
+
 fn parse_ini_entry(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
     if t.is_empty() || t.starts_with([';', '#', '[']) {
@@ -325,7 +390,8 @@ impl SettingsIni {
         let mut values = HashMap::new();
         for line in &lines {
             if let Some((k, v)) = parse_ini_entry(line) {
-                values.insert(k.to_owned(), v.to_owned());
+                let canonical = resolve_ini_key(k).unwrap_or(k);
+                values.insert(canonical.to_owned(), v.to_owned());
             }
         }
         Self {
@@ -437,18 +503,10 @@ impl SettingsIni {
             ("water_lighting_quality", "high"),
             ("water_simulation_quality", "high"),
         ];
-        for (k, v) in PS5_PRO {
-            let sec = GAME_SETTINGS
-                .iter()
-                .find(|m| m.key == *k)
-                .map_or(IniSection::Untested, |m| m.section);
-            self.set(k, v, sec);
-        }
-        self.save()
+        self.apply_preset_entries(PS5_PRO)
     }
 
     pub fn apply_preset_balanced(&mut self) -> Result<(), String> {
-        self.ensure_preset_backup()?;
         const BALANCED: &[(&str, &str)] = &[
             ("directional_shadow_quality", "high"),
             ("global_illumination_quality", "medium"),
@@ -462,7 +520,28 @@ impl SettingsIni {
             ("shadow_soft_shadows", "medium"),
             ("draw_scale", "100%"),
         ];
-        for (k, v) in BALANCED {
+        self.apply_preset_entries(BALANCED)
+    }
+
+    /// Applies an 8 GB VRAM-friendly Ray Tracing preset prioritizing stable frame times.
+    pub fn apply_preset_rt_optimized(&mut self) -> Result<(), String> {
+        const RT_OPTIMIZED: &[(&str, &str)] = &[
+            ("bvh_quality", "medium"),
+            ("rt_directional_shadows", "low"),
+            ("rt_local_shadows", "low"),
+            ("rt_lod_light_shadows", "on"),
+            ("rt_dynamic_shadows", "on"),
+            ("reflection_quality", "medium"),
+            ("lighting_quality", "medium"),
+            ("global_illumination_quality", "low"),
+            ("shadow_soft_shadows", "medium"),
+        ];
+        self.apply_preset_entries(RT_OPTIMIZED)
+    }
+
+    fn apply_preset_entries(&mut self, entries: &[(&str, &str)]) -> Result<(), String> {
+        self.ensure_preset_backup()?;
+        for (k, v) in entries {
             let sec = GAME_SETTINGS
                 .iter()
                 .find(|m| m.key == *k)
@@ -1090,5 +1169,28 @@ mod tests {
         assert!(text.contains("# Live hotkeys:"));
         assert!(text.contains("MoveUp = I"));
         assert!(text.contains("InvertY = 1"));
+    }
+
+    #[test]
+    fn rt_8gb_preset_sets_expected_rt_and_lighting_keys() {
+        let dir = std::env::temp_dir().join(format!("rafx-rt8gb-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        let mut ini = SettingsIni::from_text(path, "", false);
+
+        ini.apply_preset_rt_optimized().unwrap();
+        assert_eq!(ini.get("bvh_quality"), "medium");
+        assert_eq!(ini.get("rt_directional_shadows"), "low");
+        assert_eq!(ini.get("rt_local_shadows"), "low");
+        assert_eq!(ini.get("rt_lod_light_shadows"), "on");
+        assert_eq!(ini.get("rt_dynamic_shadows"), "on");
+        assert_eq!(ini.get("reflection_quality"), "medium");
+        assert_eq!(ini.get("lighting_quality"), "medium");
+        assert_eq!(ini.get("global_illumination_quality"), "low");
+        assert_eq!(ini.get("shadow_soft_shadows"), "medium");
+        assert!(ini.has_preset_backup);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

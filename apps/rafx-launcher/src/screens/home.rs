@@ -60,9 +60,18 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             theme::card_title(ui, tr(lang, "Iniciar", "Launch"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::pill(ui, "Series S + Stream 2500", false).clicked() {
+                let series_s_label = if app.system.vram_mb() > 0 && app.system.vram_mb() <= crate::settings::LOW_VRAM_THRESHOLD_MB {
+                    "Series S + Stream 1800"
+                } else {
+                    "Series S + Stream 2500"
+                };
+                if theme::pill(ui, series_s_label, false).clicked() {
                     app.settings.console = Console::SeriesS;
                     app.settings.start.series_s();
+                    app.settings.start.stream_budget = crate::settings::recommended_stream_budget(
+                        Console::SeriesS,
+                        app.system.vram_mb(),
+                    );
                     app.settings.save();
                     app.sync_start_to_ini();
                 }
@@ -85,11 +94,12 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
         };
         ui.label(
             RichText::new(format!(
-                "{} fps · {} · {} · {} · {}",
+                "{} fps · {} · {} · {} · {} · {}",
                 app.settings.start.fps.label(lang),
                 app.settings.start.resolution.label(lang),
                 app.settings.start.upscaler.label(lang),
                 app.settings.start.scale.label(lang),
+                app.settings.ray_tracing.short_label(lang),
                 budget
             ))
             .size(10.0)
@@ -405,21 +415,25 @@ fn quick_card(app: &mut RafxApp, ui: &mut egui::Ui) {
         ui.label(RichText::new(app.settings.input.hint(lang)).size(11.0).color(theme::FAINT));
         let vram = app.system.vram_mb();
         if vram >= 1024 {
-            let recommended = if vram <= 10 * 1024 { Console::SeriesS } else { Console::SeriesX };
-            let profile = match recommended {
-                Console::SeriesS => "Series S",
-                Console::SeriesX => "Series X",
-            };
             let gb = vram as f64 / 1024.0;
             let gb_s = format!("{gb:.0}");
-            ui.label(
-                RichText::new(tf(
+            let msg = if vram <= 10 * 1024 {
+                tr(
                     lang,
-                    "With {0} GB of VRAM, the {1} profile is recommended.",
-                    &[&gb_s, profile],
-                ))
-                .size(10.0)
-                .color(theme::FAINT),
+                    "{gb} GB de VRAM: Series X libera Native/DLAA com streaming automático (use Series S só para economizar VRAM).",
+                    "{gb} GB VRAM detected: Series X unlocks Native/DLAA with auto streaming (use Series S only to save VRAM).",
+                )
+            } else {
+                tr(
+                    lang,
+                    "{gb} GB de VRAM: perfil Series X recomendado (Native/DLAA liberado).",
+                    "{gb} GB VRAM detected: full Series X profile recommended (Native/DLAA unlocked).",
+                )
+            };
+            ui.label(
+                RichText::new(msg.replace("{gb}", &gb_s))
+                    .size(10.0)
+                    .color(theme::FAINT),
             );
         }
     });

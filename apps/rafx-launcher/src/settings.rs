@@ -430,6 +430,68 @@ impl AsyncComputeMode {
     }
 }
 
+/// Hardware ray tracing master switch (`RAFX_RT`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RayTracingMode {
+    #[default]
+    Hardware,
+    Off,
+}
+
+impl RayTracingMode {
+    pub const ALL: [Self; 2] = [Self::Hardware, Self::Off];
+
+    pub const fn env_value(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Hardware => "Hardware (DXR)",
+            Self::Off => tr(lang, "Desligado", "Off"),
+        }
+    }
+
+    pub fn short_label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Hardware => "RT Hardware",
+            Self::Off => tr(lang, "RT Off", "RT Off"),
+        }
+    }
+}
+
+/// Controls GPU-side BVH fast-trace skips (`RAFX_RT_FAST_TRACE`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RtFastTraceMode {
+    #[default]
+    Auto,
+    All,
+    Off,
+}
+
+impl RtFastTraceMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::All, Self::Off];
+
+    pub const fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::All => Some("all"),
+            Self::Off => Some("off"),
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Auto => "Auto (TLAS)",
+            Self::All => tr(lang, "Tudo (TLAS + Shader)", "All (TLAS + Shader)"),
+            Self::Off => tr(lang, "Desligado (Sempre Refazer)", "Off (Always Rebuild)"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccentTint {
     #[default]
@@ -573,6 +635,10 @@ pub struct Settings {
     pub mfg_unlocker_dll: Option<PathBuf>,
     pub xess_dir: Option<PathBuf>,
     pub gpu_dred: bool,
+    pub ray_tracing: RayTracingMode,
+    pub rt_fast_trace: RtFastTraceMode,
+    #[serde(default)]
+    pub config_revision: u32,
     pub ultrawide: bool,
     pub vsync: VSyncMode,
     #[serde(default = "default_true")]
@@ -640,7 +706,10 @@ impl Default for Settings {
             mfg_unlocker: false,
             mfg_unlocker_dll: None,
             xess_dir: None,
-            gpu_dred: true,
+            gpu_dred: false,
+            ray_tracing: RayTracingMode::default(),
+            rt_fast_trace: RtFastTraceMode::default(),
+            config_revision: CURRENT_CONFIG_REVISION,
             ultrawide: false,
             vsync: VSyncMode::default(),
             allow_tearing: true,
@@ -979,16 +1048,25 @@ pub fn base_dir() -> PathBuf {
         .join("RafxNvidiaBenchmark")
 }
 
+/// Current config migration revision (1 = `gpu_dred` defaults to `false`).
+const CURRENT_CONFIG_REVISION: u32 = 1;
+
 impl Settings {
     fn file() -> PathBuf {
         base_dir().join("launcher.json")
     }
 
     pub fn load() -> Settings {
-        std::fs::read_to_string(Self::file())
+        let mut loaded: Settings = std::fs::read_to_string(Self::file())
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if loaded.config_revision < CURRENT_CONFIG_REVISION {
+            loaded.gpu_dred = false;
+            loaded.config_revision = CURRENT_CONFIG_REVISION;
+            loaded.save();
+        }
+        loaded
     }
 
     pub fn save(&self) {
@@ -1059,6 +1137,10 @@ mod tests {
         let parsed: Settings = serde_json::from_str("{}").expect("default settings parse");
         assert_eq!(parsed.language, Language::Auto);
         assert!(parsed.allow_tearing);
+
+        let def = Settings::default();
+        assert!(!def.gpu_dred);
+        assert_eq!(def.config_revision, super::CURRENT_CONFIG_REVISION);
 
         let pt_legacy: Settings =
             serde_json::from_str(r#"{"language":"Pt","start":{"upscaler":"Ditto"},"dlss_int8":true}"#).expect("legacy pt parse");

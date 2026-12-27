@@ -383,10 +383,18 @@ pub(crate) fn init(device: &ID3D12Device) {
 /// Loads the DLL requested by the user for the life of the process. Title
 /// startup calls this before creating the host device; `init` also calls it
 /// before `slInit` for callers that create the host directly.
+fn parse_mfg_unlocker_path(value: Option<&std::ffi::OsStr>) -> Option<std::ffi::OsString> {
+    let raw = value?;
+    let trimmed = raw.to_string_lossy().trim().to_ascii_lowercase();
+    (!matches!(trimmed.as_str(), "" | "0" | "off" | "false" | "no")).then(|| raw.to_os_string())
+}
+
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
-        let Some(path) = std::env::var_os("RAFX_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+        let Some(path) = parse_mfg_unlocker_path(std::env::var_os("RAFX_MFG_UNLOCKER").as_deref()) else {
+            return;
+        };
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
                 "MFG Unlocker: not loaded; DLSS INT8 provides frame generation (the two crash together; RAFX_DLSS_INT8_FG)"
@@ -451,7 +459,7 @@ fn dlss_int8_fg() -> bool {
     match std::env::var("RAFX_DLSS_INT8_FG").as_deref().map(str::trim) {
         Ok("1") => true,
         Ok("0") => false,
-        _ => std::env::var_os("RAFX_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
+        _ => parse_mfg_unlocker_path(std::env::var_os("RAFX_MFG_UNLOCKER").as_deref()).is_some(),
     }
 }
 
@@ -1160,5 +1168,18 @@ mod tests {
         assert!(dlssg_result_ok(RESULT_WARN_OUT_OF_VRAM));
         assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
         assert!(!dlssg_result_ok(1));
+    }
+
+    #[test]
+    fn mfg_unlocker_env_treats_zero_and_off_words_as_disabled() {
+        use std::ffi::OsStr;
+        for off in ["", "0", " 0 ", "off", "OFF", "false", "no"] {
+            assert_eq!(super::parse_mfg_unlocker_path(Some(OsStr::new(off))), None, "{off:?}");
+        }
+        assert_eq!(super::parse_mfg_unlocker_path(None), None);
+        assert_eq!(
+            super::parse_mfg_unlocker_path(Some(OsStr::new(r"C:\tools\mfg.dll"))),
+            Some(OsStr::new(r"C:\tools\mfg.dll").to_os_string())
+        );
     }
 }

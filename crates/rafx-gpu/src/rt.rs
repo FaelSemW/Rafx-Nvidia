@@ -60,8 +60,9 @@
 //! the arena's block and the slabs.
 //!
 //! Translated programs that query a structure view (`rafx_shader::emit::sites`) are bound
-//! the host top level of the view's address ([`structure`]), or an empty top level of ours
-//! when none was built there.
+//! the host top level of the view's address ([`structure`]), waiting for concurrent in-flight
+//! builds before dispatching (`RAFX_RT=off` and null views keep the empty top level; unbuilt
+//! non-null addresses are dropped rather than tracing an empty TLAS).
 //!
 //! The title's compacted-size asks are answered from the host structure's own post-build
 //! information (emitted into a layer buffer at the build, copied into the title's destination
@@ -97,7 +98,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -197,19 +199,32 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
-/// `RAFX_RT=off` keeps the DXR bindings valid with an empty TLAS.
+/// Parses `RAFX_RT` into `Some(rt_off)` or `None` when unrecognized.
+fn parse_rt_off(value: Option<&str>) -> Option<bool> {
+    let raw = value.unwrap_or("").trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "off" | "0" | "false" | "no" => Some(true),
+        "" | "hardware" | "on" | "1" | "true" | "yes" => Some(false),
+        _ => None,
+    }
+}
+
+/// `RAFX_RT=off` (or `0`/`false`/`no`) keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
-        let value = std::env::var("RAFX_RT").unwrap_or_default();
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" => {
+        let value = std::env::var("RAFX_RT").ok();
+        match parse_rt_off(value.as_deref()) {
+            Some(true) => {
                 tracing::info!("host ray tracing: RAFX_RT=off, rays trace against an empty TLAS");
                 true
             }
-            "" | "hardware" => false,
-            value => {
-                tracing::warn!(value, "host ray tracing: invalid RAFX_RT, using hardware");
+            Some(false) => false,
+            None => {
+                tracing::warn!(
+                    value = value.as_deref().unwrap_or(""),
+                    "host ray tracing: invalid RAFX_RT, using hardware (use hardware/on or off)"
+                );
                 false
             }
         }
@@ -1384,12 +1399,169 @@ pub(crate) fn released(at: usize, len: usize) {
     }
 }
 
+/// Active host RT build / rehydrate / copy calls across recording threads.
+#[derive(Default)]
+struct FlightState {
+    active: usize,
+    done_seq: u64,
+}
+
+static IN_FLIGHT: Mutex<FlightState> = Mutex::new(FlightState { active: 0, done_seq: 0 });
+static IN_FLIGHT_CV: Condvar = Condvar::new();
+
+thread_local! {
+    /// Prevents a thread already inside a build/rehydrate/copy call from waiting on itself.
+    static IN_BUILD_FLIGHT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Bounded wait for concurrent CPU RT builds/copies before falling back or dropping.
+const IN_FLIGHT_WAIT: Duration = Duration::from_secs(2);
+
+/// RAII tracker around `built`, `rehydrated`, and `copied` so concurrent `structure`,
+/// `heap_structures`, and `copied` calls wait for in-flight TLAS/BLAS registration instead of
+/// reading an empty or unbuilt map entry.
+struct BuildFlight;
+
+impl BuildFlight {
+    fn enter() -> Self {
+        IN_BUILD_FLIGHT.with(|depth| depth.set(depth.get() + 1));
+        let mut state = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        state.active += 1;
+        Self
+    }
+}
+
+impl Drop for BuildFlight {
+    fn drop(&mut self) {
+        IN_BUILD_FLIGHT.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        let mut state = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
+        state.done_seq = state.done_seq.wrapping_add(1);
+        IN_FLIGHT_CV.notify_all();
+    }
+}
+
+fn wait_in_flight_with(
+    mutex: &Mutex<FlightState>,
+    cv: &Condvar,
+    timeout: Duration,
+    reentrant: bool,
+    mut ready: impl FnMut() -> bool,
+) -> bool {
+    if ready() {
+        return true;
+    }
+    if reentrant {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if state.active == 0 {
+            drop(state);
+            return ready();
+        }
+        let observed_seq = state.done_seq;
+        drop(state);
+        if ready() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        state = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        while state.active > 0 && state.done_seq == observed_seq {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(state);
+                return ready();
+            }
+            let (guard, timed_out) = cv.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if timed_out.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+/// Waits while another thread is actively building, rehydrating, or copying structures until
+/// `ready` returns `true` or all in-flight RT work settles (bounded by [`IN_FLIGHT_WAIT`]).
+fn wait_for_in_flight(ready: impl FnMut() -> bool) -> bool {
+    let reentrant = IN_BUILD_FLIGHT.with(|depth| depth.get() > 0);
+    wait_in_flight_with(&IN_FLIGHT, &IN_FLIGHT_CV, IN_FLIGHT_WAIT, reentrant, ready)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StructureAction {
+    BindHost,
+    BindEmpty,
+    DropUnbuilt,
+}
+
+#[inline]
+fn structure_action(rt_off: bool, title: Option<u64>, has_built_top: bool) -> StructureAction {
+    if has_built_top {
+        StructureAction::BindHost
+    } else if rt_off || title.is_none() {
+        StructureAction::BindEmpty
+    } else {
+        StructureAction::DropUnbuilt
+    }
+}
+
+struct TopBinding {
+    resource: ID3D12Resource,
+    gpu: u64,
+    span: Option<Arc<Span>>,
+    holds: Option<Arc<Holds>>,
+    ranges: Option<Arc<Vec<Arc<Range>>>>,
+    range: Option<Arc<Range>>,
+}
+
+fn find_top_binding(title: u64) -> Option<TopBinding> {
+    map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).map(|s| TopBinding {
+        resource: s.resource.clone(),
+        gpu: s.gpu,
+        span: s.span.clone(),
+        holds: s.holds.clone(),
+        ranges: s.ranges.clone(),
+        range: s.range.clone(),
+    })
+}
+
+fn has_top(title: u64) -> bool {
+    map_read().as_ref().and_then(|m| m.get(&title)).is_some_and(|s| s.top)
+}
+
+static DROPPED_UNBUILT_WINDOW: AtomicU64 = AtomicU64::new(0);
+
+/// Returns and clears unbuilt-TLAS RT dispatch drops since the last check.
+pub(crate) fn take_dropped_unbuilt() -> u64 {
+    DROPPED_UNBUILT_WINDOW.swap(0, Ordering::Relaxed)
+}
+
+fn warn_unbuilt_top(title: u64, hash: &str) {
+    static WARNED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.len() < 8 && !warned.contains(&title) {
+        warned.push(title);
+        tracing::warn!(
+            at = format_args!("{title:#x}"),
+            hash,
+            "host ray tracing: dispatch dropped because its top-level structure is not built yet \
+             (first 8 distinct addresses logged)"
+        );
+    }
+}
+
 /// The host GPU address of the top level a structure view names, for a translated query
-/// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
-/// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
-/// declaration gives otherwise) this is.
+/// (`draw.rs`): the host structure mapped at `title`, awaiting any in-flight build/copy if
+/// needed. Null views (`title == None`) and `RAFX_RT=off` use the empty top level; a non-null
+/// top level that is still unbuilt under hardware RT returns `None` so the dispatch is dropped
+/// instead of tracing empty geometry. Counted for the program `hash` (as logs name it), whose
+/// structure view `view` this is.
 ///
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
@@ -1413,32 +1585,51 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
-    list.note_rt_read();
     let pool = ready.copies.gpu;
-    if let Some(title) = title
-        && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
+    let rt_off = off();
+    let mut bound = title.and_then(find_top_binding);
+    if let Some(addr) = title
+        && !rt_off
+        && bound.is_none()
     {
-        list.keep(&s.resource);
-        keep_span(list, &s.span);
-        if let Some(holds) = &s.holds {
-            keep_holds(list, holds);
-        }
-        if let Some(r) = &s.ranges {
-            list.hold(Box::new(r.clone()));
-        }
-        let array = match &s.range {
-            Some(r) => {
-                list.hold(Box::new(r.clone()));
-                pool + r.at
-            }
-            None => pool,
-        };
-        count(hash, P_BOUND_HOST);
-        return Some((s.gpu, array));
+        wait_for_in_flight(|| has_top(addr));
+        bound = find_top_binding(addr);
     }
-    list.keep(&ready.empty);
-    count(hash, P_BOUND_EMPTY);
-    Some((ready.empty_gpu, pool))
+    match structure_action(rt_off, title, bound.is_some()) {
+        StructureAction::BindHost => {
+            let s = bound.expect("checked above");
+            list.note_rt_read();
+            list.keep(&s.resource);
+            keep_span(list, &s.span);
+            if let Some(holds) = &s.holds {
+                keep_holds(list, holds);
+            }
+            if let Some(r) = &s.ranges {
+                list.hold(Box::new(r.clone()));
+            }
+            let array = match &s.range {
+                Some(r) => {
+                    list.hold(Box::new(r.clone()));
+                    pool + r.at
+                }
+                None => pool,
+            };
+            count(hash, P_BOUND_HOST);
+            Some((s.gpu, array))
+        }
+        StructureAction::BindEmpty => {
+            list.note_rt_read();
+            list.keep(&ready.empty);
+            count(hash, P_BOUND_EMPTY);
+            Some((ready.empty_gpu, pool))
+        }
+        StructureAction::DropUnbuilt => {
+            count(hash, P_DROPPED);
+            DROPPED_UNBUILT_WINDOW.fetch_add(1, Ordering::Relaxed);
+            warn_unbuilt_top(title.unwrap_or(0), hash);
+            None
+        }
+    }
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -1889,11 +2080,11 @@ fn block_counts() -> (u64, u64, u64, u64) {
 //
 // Title view-heap slots that hold a structure view show, at the same host index, the host top
 // level at that view's address: for programs that pick their structure from the heap by an
-// index they read from memory. A top level's name is its card address and never changes, so
-// a slot shows our empty top level until the first build there has run ([`Remake`], once per
-// top level), and that address from then on; a build afterwards is in place and changes only
-// what the slot keeps ([`shown_built`]). (Before the first build the address holds no
-// structure D3D12 may trace; the title's window test leaves the view's address as it is.)
+// index they read from memory. A slot written before the first build temporarily holds our
+// empty top level and is remade synchronously as soon as that top level is built or copied
+// ([`shown_built`]), so subsequent dispatches (`heap_structures`) never trace an empty stand-in
+// after the build is recorded. In-place rebuilds at the same GPU address only update what the
+// slot keeps (`holds` and `span`).
 
 /// A top level, as a heap slot shows it and keeps it: its buffer, the span of its bytes in a
 /// reserved block, and the bottom levels it holds.
@@ -1973,131 +2164,164 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     Some(resource)
 }
 
-/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
-/// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
-/// submission has finished ([`Remake`]), the empty top level until then; else they keep what
-/// it holds now.
+/// The top level at `dest` was built or copied into `gpu` (its name), with `span` and `holds`:
+/// records it in [`Slots::built`] and immediately remakes any view-heap slots for `dest` that
+/// held `None` or another address (such as `empty_gpu` from before the first build). In-place
+/// rebuilds at the same `gpu` refresh only `holds` and `span`. Must be called with neither
+/// [`MAP`] nor [`HEAP_SLOTS`] locked.
 fn shown_built(
-    l: &HostList,
     dest: u64,
     resource: &ID3D12Resource,
     gpu: u64,
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
-            );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
-            }
-            return;
+    let shown = Shown {
+        resource: resource.clone(),
+        gpu,
+        span: span.clone(),
+        holds: holds.clone(),
+    };
+    let (handles, retired_old): (Vec<u64>, Vec<Shown>) = {
+        let mut guard = heap_slots();
+        let s = guard.get_or_insert_with(Slots::default);
+        let mut retired = Vec::new();
+        if let Some(old) = s.built.insert(dest, shown) {
+            retired.push(old);
         }
-    }
-    let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
-    l.defer_host(move || {
-        H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-        crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
-    });
-}
-
-/// Dropped when the submission that builds a top level has finished: the slots of `dest` show it.
-struct Remake {
-    dest: u64,
-    shown: Option<Shown>,
-}
-
-impl Drop for Remake {
-    fn drop(&mut self) {
-        let Some(shown) = self.shown.take() else { return };
-        H[H_RUN].fetch_add(1, Ordering::Relaxed);
-        let handles: Vec<u64> = {
-            let mut s = heap_slots();
-            let s = s.get_or_insert_with(Slots::default);
-            let gpu = shown.gpu;
-            if let Some(old) = s.built.insert(self.dest, shown) {
-                crate::host::retire(old);
+        let mut remake_handles = Vec::new();
+        for (&h, (title, now)) in s.by_handle.iter_mut() {
+            if *title != dest {
+                continue;
             }
-            s.by_handle
-                .iter()
-                .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
-                .map(|(&h, _)| h)
-                .collect()
-        };
-        // Only a slot that still holds a view of this top level: one the title wrote with
-        // another view since leaves the registry.
-        let (now, stale): (Vec<u64>, Vec<u64>) =
-            handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
-        if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
+            match now {
+                Some(n) if n.gpu == gpu => {
+                    if let Some(old) = std::mem::replace(&mut n.holds, holds.clone()) {
+                        crate::host::retire(old);
+                    }
+                    if let Some(old) = std::mem::replace(&mut n.span, span.clone()) {
                         crate::host::retire(old);
                     }
                 }
+                _ => remake_handles.push(h),
             }
         }
-        for handle in now {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+        (remake_handles, retired)
+    };
+    for old in retired_old {
+        crate::host::retire(old);
+    }
+    if handles.is_empty() {
+        return;
+    }
+    H[H_RETIRED].fetch_add(handles.len() as u64, Ordering::Relaxed);
+    let (now, stale): (Vec<u64>, Vec<u64>) =
+        handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(dest));
+    if !stale.is_empty() {
+        let removed: Vec<Shown> = heap_slots()
+            .as_mut()
+            .map_or_else(Vec::new, |s| {
+                stale
+                    .into_iter()
+                    .filter_map(|h| s.by_handle.remove(&h).and_then(|(_, old)| old))
+                    .collect()
+            });
+        for old in removed {
+            crate::host::retire(old);
         }
+    }
+    for handle in now {
+        H[H_RUN].fetch_add(1, Ordering::Relaxed);
+        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
 }
 
-/// At a bind of a program that picks structures from the view heap (`shader_replace`, a
-/// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
-/// made, and the list keeps what every slot shows and the structure at its title address now
-/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
-/// dispatch is dropped (counted for `hash`).
+#[inline]
+fn slot_needs_remake(now_gpu: Option<u64>, built_gpu: Option<u64>) -> bool {
+    match now_gpu {
+        None => true,
+        Some(cur) => built_gpu.is_some_and(|b| b != cur),
+    }
+}
+
+/// Syncs any built top levels present in `MAP` into `Slots::built`, waits for in-flight builds
+/// if any live heap slot still points to `empty_gpu` or `None`, remakes stale/`empty_gpu` slots
+/// that now have a host TLAS, and returns `false` if hardware RT has no resolved top level in
+/// any view-heap slot.
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    let Some(ready) = made() else {
         count(hash, P_DROPPED);
         return false;
-    }
-    list.note_rt_read();
+    };
+    let rt_off = off();
+    let empty_gpu = ready.empty_gpu;
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
-    // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
+    let (entries, has_unresolved): (Vec<(u64, u64)>, bool) = heap_slots()
         .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+        .map(|s| {
+            let mut unresolved = false;
+            let entries = s
+                .by_handle
+                .iter()
+                .map(|(&h, (t, now))| {
+                    if now.as_ref().is_none_or(|n| n.gpu == empty_gpu) {
+                        unresolved = true;
+                    }
+                    (h, *t)
+                })
+                .collect();
+            (entries, unresolved)
+        })
         .unwrap_or_default();
+    if !rt_off && has_unresolved {
+        wait_for_in_flight(|| {
+            heap_slots().as_ref().is_none_or(|s| {
+                s.by_handle.values().all(|(title, now)| {
+                    now.as_ref().is_some_and(|n| n.gpu != empty_gpu)
+                        || s.built.contains_key(title)
+                        || has_top(*title)
+                })
+            })
+        });
+    }
+    // A slot the title wrote with another view since is let go of here.
     let stale: Vec<u64> = entries
         .iter()
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
-    let unmade: Vec<u64> = {
-        let mut s = heap_slots();
-        let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
-            }
-        }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
-    };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
-    }
+    // Read MAP first (never under `heap_slots`) so missing `built` entries stay in sync.
+    let map_tops: Vec<(u64, Shown)> = map_read().as_ref().map_or_else(Vec::new, |m| {
+        entries
+            .iter()
+            .filter_map(|&(_, t)| {
+                m.get(&t).filter(|s| s.top).map(|s| {
+                    (
+                        t,
+                        Shown {
+                            resource: s.resource.clone(),
+                            gpu: s.gpu,
+                            span: s.span.clone(),
+                            holds: s.holds.clone(),
+                        },
+                    )
+                })
+            })
+            .collect()
+    });
     let mut titles: Vec<u64> = Vec::new();
-    let mut shown = 0usize;
-    if let Some(s) = heap_slots().as_ref() {
+    let mut active_slots = 0usize;
+    let mut host_shown = 0usize;
+    let collect_slots = |s: &Slots,
+                         titles: &mut Vec<u64>,
+                         active_slots: &mut usize,
+                         host_shown: &mut usize| {
         for (title, now) in s.by_handle.values() {
+            *active_slots += 1;
             if let Some(now) = now {
-                shown += 1;
+                if now.gpu != empty_gpu {
+                    *host_shown += 1;
+                }
                 list.keep(&now.resource);
                 keep_span(list, &now.span);
                 if let Some(holds) = &now.holds {
@@ -2107,6 +2331,40 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             if !titles.contains(title) {
                 titles.push(*title);
             }
+        }
+    };
+    let remake_handles: Vec<u64> = {
+        let mut guard = heap_slots();
+        let s = guard.get_or_insert_with(Slots::default);
+        for h in &stale {
+            if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                crate::host::retire(old);
+            }
+        }
+        for (t, shown) in map_tops {
+            if !s.built.contains_key(&t) {
+                s.built.insert(t, shown);
+            }
+        }
+        let remake: Vec<u64> = s
+            .by_handle
+            .iter()
+            .filter(|(_, (title, now))| {
+                slot_needs_remake(now.as_ref().map(|n| n.gpu), s.built.get(title).map(|b| b.gpu))
+            })
+            .map(|(&h, _)| h)
+            .collect();
+        if remake.is_empty() {
+            collect_slots(s, &mut titles, &mut active_slots, &mut host_shown);
+        }
+        remake
+    };
+    if !remake_handles.is_empty() {
+        for handle in remake_handles {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+        }
+        if let Some(s) = heap_slots().as_ref() {
+            collect_slots(s, &mut titles, &mut active_slots, &mut host_shown);
         }
     }
     if let Some(m) = map_read().as_ref() {
@@ -2120,17 +2378,24 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             }
         }
     }
-    if shown == 0 {
+    if host_shown == 0 {
         H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
                 hash,
-                "host ray tracing: a program that picks structures from the view heap is dispatched while no heap slot \
-                 shows a structure: a slot its records name holds no structure view of the layer's"
+                active_slots,
+                "host ray tracing: a program that picks structures from the view heap is dispatched while no heap \
+                 slot shows a host top-level structure"
             );
         });
+        if !rt_off {
+            count(hash, P_DROPPED);
+            DROPPED_UNBUILT_WINDOW.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
     }
+    list.note_rt_read();
     true
 }
 
@@ -2285,6 +2550,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         return;
     }
     let Some(ready) = ready() else { return };
+    let _flight = BuildFlight::enter();
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -2453,6 +2719,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         return;
     }
     let Some(ready) = ready() else { return };
+    let _flight = BuildFlight::enter();
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -2500,6 +2767,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     if mode == CLONE && dest == source {
         return;
     }
+    // If another thread is actively building the copy source, wait before entering our own flight.
+    if !map_read().as_ref().is_some_and(|m| m.contains_key(&source)) {
+        wait_for_in_flight(|| map_read().as_ref().is_some_and(|m| m.contains_key(&source)));
+    }
+    let _flight = BuildFlight::enter();
     if mode != COMPACT && mode != CLONE {
         C[C_COPY_OTHER_MODE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -2549,9 +2821,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             (lease.resource.clone(), lease.gpu, None, Some(lease))
         }
     };
+    let mut top_shown: Option<(ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = None;
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
+        let mut map_guard = map();
+        let m = map_guard.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
             gone(m, dest);
@@ -2656,6 +2929,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        if top {
+            top_shown = Some((resource.clone(), gpu, span.clone(), holds.clone()));
+        }
         put(
             m,
             dest,
@@ -2677,6 +2953,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updated,
             },
         );
+        drop(map_guard);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -2692,6 +2969,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             });
         }
     });
+    if let Some((resource, gpu, span, holds)) = top_shown {
+        shown_built(dest, &resource, gpu, &span, &holds);
+    }
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
     }
@@ -2792,18 +3072,25 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
-    }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
+    let needs_patch = !job.transforms.is_empty() || !job.decodes.is_empty() || !job.positions.is_empty();
+    let patched = if needs_patch {
+        let mut geometries = job.geometries.clone();
+        for g in job.transforms.iter().map(|t| t.0) {
+            geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for g in job.decodes.iter().map(|d| d.0) {
+            geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for g in job.positions.iter().map(|p| p.0) {
+            geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        Some(geometries)
+    } else {
+        None
+    };
+    let geometries = patched.as_deref().unwrap_or(&job.geometries);
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -3312,16 +3599,20 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
+    let mut tops = Vec::new();
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, jobs, rehydrate, &mut tops);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
         }
     });
+    for (dest, resource, gpu, span, holds) in &tops {
+        shown_built(*dest, resource, *gpu, span, holds);
+    }
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
     }
@@ -3516,7 +3807,14 @@ fn reuse_rejects_aliases_and_intervening_writes() {
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+#[allow(clippy::type_complexity)]
+fn record_jobs(
+    ready: &Ready,
+    l: &HostList,
+    mut jobs: Vec<Job>,
+    rehydrate: bool,
+    out_tops: &mut Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)>,
+) -> bool {
     let _zone = rafx_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -4083,9 +4381,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         l4.ResourceBarrier(&after);
     }
-    for (dest, resource, gpu, span, holds) in &tops {
-        shown_built(l, *dest, resource, *gpu, span, holds);
-    }
+    out_tops.extend(tops);
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
@@ -6393,5 +6689,78 @@ mod live_retirement_tests {
         assert!(weak.upgrade().is_some());
         drop(old);
         assert!(weak.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+mod g2_integrity_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn structure_action_refuses_empty_fallback_for_unbuilt_non_null_tlas() {
+        assert_eq!(structure_action(false, Some(0x1234_0000), true), StructureAction::BindHost);
+        assert_eq!(structure_action(false, Some(0x1234_0000), false), StructureAction::DropUnbuilt);
+        assert_eq!(structure_action(false, None, false), StructureAction::BindEmpty);
+        assert_eq!(structure_action(true, Some(0x1234_0000), false), StructureAction::BindEmpty);
+        assert_eq!(structure_action(true, None, false), StructureAction::BindEmpty);
+    }
+
+    #[test]
+    fn wait_in_flight_waits_for_concurrent_builder_then_proceeds() {
+        let mutex = Arc::new(Mutex::new(FlightState { active: 1, done_seq: 0 }));
+        let cv = Arc::new(Condvar::new());
+        let built = Arc::new(AtomicBool::new(false));
+
+        let m2 = Arc::clone(&mutex);
+        let cv2 = Arc::clone(&cv);
+        let b2 = Arc::clone(&built);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            b2.store(true, Ordering::Release);
+            let mut s = m2.lock().unwrap();
+            s.active = 0;
+            s.done_seq += 1;
+            cv2.notify_all();
+        });
+
+        let ready = wait_in_flight_with(&mutex, &cv, Duration::from_secs(1), false, || {
+            built.load(Ordering::Acquire)
+        });
+        assert!(ready);
+        assert!(built.load(Ordering::Acquire));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn wait_in_flight_never_self_deadlocks_when_reentrant() {
+        let mutex = Mutex::new(FlightState { active: 1, done_seq: 0 });
+        let cv = Condvar::new();
+        assert!(!wait_in_flight_with(&mutex, &cv, Duration::from_secs(1), true, || false));
+    }
+
+    #[test]
+    fn slot_needs_remake_catches_unmade_empty_and_relocated_slots() {
+        let empty = 0x1000;
+        let built = 0x2000;
+        let relocated = 0x3000;
+        assert!(slot_needs_remake(None, None));
+        assert!(slot_needs_remake(None, Some(built)));
+        assert!(!slot_needs_remake(Some(empty), None));
+        assert!(slot_needs_remake(Some(empty), Some(built)));
+        assert!(!slot_needs_remake(Some(built), Some(built)));
+        assert!(slot_needs_remake(Some(built), Some(relocated)));
+    }
+
+    #[test]
+    fn parse_rt_off_accepts_hardware_and_off_variants() {
+        assert_eq!(parse_rt_off(None), Some(false));
+        for on in ["", "hardware", "ON", "on", "1", "true", "yes"] {
+            assert_eq!(parse_rt_off(Some(on)), Some(false), "{on:?}");
+        }
+        for off_val in ["off", "OFF", "0", " 0 ", "false", "no"] {
+            assert_eq!(parse_rt_off(Some(off_val)), Some(true), "{off_val:?}");
+        }
+        assert_eq!(parse_rt_off(Some("bogus")), None);
     }
 }

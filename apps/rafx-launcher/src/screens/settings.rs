@@ -7,8 +7,8 @@ use crate::app::{RafxApp, Screen, human_size};
 use crate::i18n::{Language, tr};
 use crate::settings::{
     AccentTint, AchievementPosition, AsyncComputeMode, CompileThreads, DlssInt8Mode, DlssPreset,
-    DualSenseMode, GameLanguage, LightbarMode, PerfCorner, RecordThreads, TouchpadMode,
-    TriggerStrength, VSyncMode,
+    DualSenseMode, GameLanguage, LightbarMode, PerfCorner, RayTracingMode, RecordThreads,
+    RtFastTraceMode, TouchpadMode, TriggerStrength, VSyncMode,
 };
 use crate::{theme, updater};
 
@@ -286,6 +286,46 @@ fn show_graphics(app: &mut RafxApp, ui: &mut egui::Ui) {
                         });
                 });
             });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Ray Tracing (DXR)").size(12.5).color(theme::MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("cfg_ray_tracing")
+                        .selected_text(app.settings.ray_tracing.label(lang))
+                        .show_ui(ui, |ui| {
+                            for r in RayTracingMode::ALL {
+                                changed |= ui
+                                    .selectable_value(&mut app.settings.ray_tracing, r, r.label(lang))
+                                    .changed();
+                            }
+                        });
+                });
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("BVH Fast Trace").size(12.5).color(theme::MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("cfg_rt_fast_trace")
+                        .selected_text(app.settings.rt_fast_trace.label(lang))
+                        .show_ui(ui, |ui| {
+                            for f in RtFastTraceMode::ALL {
+                                changed |= ui
+                                    .selectable_value(&mut app.settings.rt_fast_trace, f, f.label(lang))
+                                    .changed();
+                            }
+                        });
+                });
+            });
+
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "Hardware RT ativa/desativa o ray tracing real (RAFX_RT). Ray Reconstruction (In Game -> Display) muda apenas o denoiser DLSS.",
+                    "Hardware RT toggles real GPU ray tracing (RAFX_RT). Ray Reconstruction (In Game -> Display) only switches the DLSS denoiser.",
+                ))
+                .size(10.5)
+                .color(theme::FAINT),
+            );
 
             ui.add_space(4.0);
             let mut bias_on = app.settings.mip_bias_x10.is_some();

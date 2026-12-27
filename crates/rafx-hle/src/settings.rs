@@ -38,9 +38,24 @@ pub use menu::{
     input_with_keys,
 };
 
-/// An option's value: one of its choices, or `None`, the title's own (the
-/// layer's, for one of the layer's options).
-type Pick = Option<usize>;
+/// A selected choice index or an explicit numeric value for console `Field`
+/// settings (such as `grass_lod = 0.8` or engine quality level `4`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PickValue {
+    Choice(usize),
+    Custom(f64),
+}
+
+/// An option's value: one of its choices, an explicit numeric console value,
+/// or `None`, the title's own (the layer's, for one of the layer's options).
+type Pick = Option<PickValue>;
+
+fn pick_value(def: &Setting, pick: Pick) -> Option<f64> {
+    match pick? {
+        PickValue::Choice(i) => Some(def.choices[i].value),
+        PickValue::Custom(v) => Some(v),
+    }
+}
 
 struct Opt {
     def: &'static Setting,
@@ -67,7 +82,11 @@ impl Opt {
         self.env
             .as_ref()
             .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| pick_value(self.def, self.running))
+    }
+
+    fn wanted_value(&self) -> Option<f64> {
+        pick_value(self.def, self.wanted)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -86,12 +105,21 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
-            Some(i) => self.def.choices[i].text.to_owned(),
+            Some(PickValue::Choice(i)) => self.def.choices[i].text.to_owned(),
+            Some(PickValue::Custom(v)) => self.number(v),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
             },
+        }
+    }
+
+    fn ini_text(&self, pick: Pick) -> String {
+        match pick {
+            Some(PickValue::Choice(i)) => self.def.choices[i].text.to_owned(),
+            Some(PickValue::Custom(v)) => self.number(v),
+            None => "default".to_owned(),
         }
     }
 
@@ -131,24 +159,142 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn is_quality_enum(s: &Setting) -> bool {
+    matches!(s.target, Target::Field { kind: Kind::I32, .. })
+        && s.choices.len() == 4
+        && s.choices[0].text == "low"
+        && s.choices[3].text == "ultra"
+}
+
+fn normalize_setting_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut sep = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if sep && !out.is_empty() {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            sep = false;
+        } else {
+            sep = true;
+        }
+    }
+    out
+}
+
+fn explicit_setting_alias(norm: &str) -> Option<&'static str> {
+    match norm {
+        "texture_distance_all" | "texture_distance_global" => Some("tex_lod_scale_global"),
+        "texture_distance_high_mat" | "texture_distance_mat_high" | "texture_distance_high_material" => {
+            Some("tex_lod_scale_mat_high")
+        }
+        "texture_distance_medium_mat"
+        | "texture_distance_med_mat"
+        | "texture_distance_mat_med"
+        | "texture_distance_medium_material" => Some("tex_lod_scale_mat_med"),
+        "texture_distance_low_mat" | "texture_distance_mat_low" | "texture_distance_low_material" => {
+            Some("tex_lod_scale_mat_low")
+        }
+        "texture_distance_buildings" => Some("tex_lod_scale_buildings"),
+        "texture_distance_objects" => Some("tex_lod_scale_objects"),
+        "texture_distance_hd_models" | "texture_distance_hd" => Some("tex_lod_scale_hd"),
+        "texture_distance_lone_hd" | "texture_distance_orphan_hd" => Some("tex_lod_scale_orphan_hd"),
+        "texture_distance_distant" | "texture_distance_lod" => Some("tex_lod_scale_lod"),
+        "texture_distance_far_1" | "texture_distance_slod1" => Some("tex_lod_scale_slod1"),
+        "texture_distance_far_2" | "texture_distance_slod2" => Some("tex_lod_scale_slod2"),
+        "texture_distance_far_3" | "texture_distance_slod3" => Some("tex_lod_scale_slod3"),
+        "texture_distance_far_4" | "texture_distance_slod4" => Some("tex_lod_scale_slod4"),
+        "object_detail_distance" => Some("lod_scale"),
+        "decoration_texture_shift" => Some("decoration_resolution_shift"),
+        "texture_upgrades_a_frame" => Some("max_tex_upgrades_per_frame"),
+        "texture_level_bias" => Some("manual_mip_bias"),
+        "people_texture_limit" | "people_max_texture_quality" => Some("ped_max_texture_quality"),
+        "people_props_texture_limit"
+        | "people_prop_texture_limit"
+        | "people_props_max_texture_quality" => Some("ped_prop_max_texture_quality"),
+        "vehicle_texture_limit" => Some("vehicle_max_texture_quality"),
+        "weapon_texture_limit" => Some("weapon_max_texture_quality"),
+        _ => None,
+    }
+}
+
+fn resolve_setting_opt<'a>(opts: &'a mut [Opt], raw_key: &str) -> Option<&'a mut Opt> {
+    if let Some(i) = opts.iter().position(|o| o.def.key == raw_key) {
+        return Some(&mut opts[i]);
+    }
+    let norm = normalize_setting_key(raw_key);
+    if let Some(i) = opts.iter().position(|o| normalize_setting_key(o.def.key) == norm) {
+        return Some(&mut opts[i]);
+    }
+    if let Some(canonical) = explicit_setting_alias(&norm)
+        && let Some(i) = opts.iter().position(|o| o.def.key == canonical)
+    {
+        return Some(&mut opts[i]);
+    }
+    opts.iter()
+        .position(|o| normalize_setting_key(o.def.label) == norm)
+        .map(|i| &mut opts[i])
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
-/// is; `Some(None)` for `default`, `None` if it is neither.
+/// is, plus direct numeric console values for `Target::Field` settings
+/// (`volumetrics_quality=4`, `grass_lod=0.8`, etc.); `Some(None)` for
+/// `default`, `None` if invalid.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
-    if value.eq_ignore_ascii_case("default") {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
         return Some(None);
     }
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
+        .position(|c| c.text.eq_ignore_ascii_case(trimmed))
     {
-        return Some(Some(i));
+        return Some(Some(PickValue::Choice(i)));
     }
-    let n = value.parse::<f64>().ok()?;
-    s.choices
-        .iter()
-        .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
+    if is_quality_enum(s) {
+        if trimmed.eq_ignore_ascii_case("custom") {
+            return Some(Some(PickValue::Custom(4.0)));
+        }
+        if trimmed.eq_ignore_ascii_case("special") {
+            return Some(Some(PickValue::Custom(5.0)));
+        }
+    }
+    let n = trimmed.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    if let Some(i) = s.choices.iter().position(|c| (c.value - n).abs() < 1e-4) {
+        return Some(Some(PickValue::Choice(i)));
+    }
+    let Target::Field { kind, .. } = s.target else {
+        return None;
+    };
+    let allow_negative = s.choices.iter().any(|c| c.value < 0.0);
+    match kind {
+        Kind::F32 => {
+            let min = if allow_negative { -64.0 } else { 0.0 };
+            (min..=4096.0).contains(&n).then_some(Some(PickValue::Custom(n)))
+        }
+        Kind::I32 => {
+            if (n - n.round()).abs() >= 1e-6 {
+                return None;
+            }
+            let int = n.round();
+            if is_quality_enum(s) {
+                (0.0..=5.0).contains(&int).then_some(Some(PickValue::Custom(int)))
+            } else {
+                let min = if allow_negative { -64.0 } else { 0.0 };
+                (min..=8192.0).contains(&int).then_some(Some(PickValue::Custom(int)))
+            }
+        }
+        Kind::U32 => {
+            if (n - n.round()).abs() >= 1e-6 {
+                return None;
+            }
+            let int = n.round();
+            (0.0..=8192.0).contains(&int).then_some(Some(PickValue::Custom(int)))
+        }
+        Kind::Bool => None,
+    }
 }
 
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
@@ -295,7 +441,9 @@ fn ours(target: Target, value: Option<f64>) {
             rafx_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => rafx_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => rafx_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => {
+            rafx_gpu::dlss::ask_scale(value.unwrap_or(rafx_gpu::dlss::DEFAULT_SCALE))
+        }
         Target::Sharpening => rafx_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => rafx_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => rafx_gpu::rr::ask(value.map(|v| v != 0.0)),
@@ -422,7 +570,7 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+        let Some(o) = resolve_setting_opt(&mut opts, e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -1094,12 +1242,9 @@ pub unsafe fn asking(manager: usize) {
         o.running = pick;
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
-            given.push(format!(
-                "draw_scale={}",
-                pick.map_or("default", |i| o.def.choices[i].text)
-            ));
+            given.push(format!("draw_scale={}", o.ini_text(pick)));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = pick_value(o.def, pick).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1303,5 +1448,64 @@ mod tests {
         assert_eq!(parse_upscaler_scale(def, "0.65"), Some(0.65));
         assert_eq!(parse_upscaler_scale(def, "1.20"), None);
         assert_eq!(parse_upscaler_scale(def, "invalid"), None);
+    }
+
+    #[test]
+    fn unset_upscaler_scale_defaults_to_quality() {
+        ours(Target::UpscalerScale, None);
+        assert!((rafx_gpu::dlss::render_size(1920, 1080).0 - 1280).abs() <= 16);
+    }
+
+    #[test]
+    fn console_preset_aliases_and_numeric_values_resolve_and_parse() {
+        let mut opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+
+        let alias_cases = [
+            ("texture_distance_all", "tex_lod_scale_global"),
+            ("texture_distance_high_mat", "tex_lod_scale_mat_high"),
+            ("texture_distance_medium_mat", "tex_lod_scale_mat_med"),
+            ("texture_distance_low_mat", "tex_lod_scale_mat_low"),
+            ("texture_distance_buildings", "tex_lod_scale_buildings"),
+            ("texture_distance_objects", "tex_lod_scale_objects"),
+            ("texture_distance_hd_models", "tex_lod_scale_hd"),
+            ("texture_distance_lone_hd", "tex_lod_scale_orphan_hd"),
+            ("texture_distance_distant", "tex_lod_scale_lod"),
+            ("texture_distance_far_1", "tex_lod_scale_slod1"),
+            ("texture_distance_far_4", "tex_lod_scale_slod4"),
+            ("object_detail_distance", "lod_scale"),
+            ("decoration_texture_shift", "decoration_resolution_shift"),
+            ("texture_upgrades_a_frame", "max_tex_upgrades_per_frame"),
+            ("texture_level_bias", "manual_mip_bias"),
+            ("people_texture_limit", "ped_max_texture_quality"),
+            ("people_props_texture_limit", "ped_prop_max_texture_quality"),
+            ("vehicle_texture_limit", "vehicle_max_texture_quality"),
+            ("weapon_texture_limit", "weapon_max_texture_quality"),
+        ];
+        for (alias, canonical) in alias_cases {
+            let resolved = resolve_setting_opt(&mut opts, alias).unwrap_or_else(|| panic!("{alias}"));
+            assert_eq!(resolved.def.key, canonical, "{alias}");
+        }
+
+        let vol = SETTINGS.iter().find(|s| s.key == "volumetrics_quality").unwrap();
+        assert_eq!(parse(vol, "4"), Some(Some(PickValue::Custom(4.0))));
+        assert_eq!(parse(vol, "custom"), Some(Some(PickValue::Custom(4.0))));
+        assert_eq!(parse(vol, "9"), None);
+
+        let water = SETTINGS.iter().find(|s| s.key == "water_quality").unwrap();
+        assert_eq!(parse(water, "4"), Some(Some(PickValue::Custom(4.0))));
+
+        let grass = SETTINGS.iter().find(|s| s.key == "grass_lod").unwrap();
+        assert_eq!(parse(grass, "0.8"), Some(Some(PickValue::Custom(0.8))));
+        assert_eq!(parse(grass, "-1.0"), None);
     }
 }

@@ -410,6 +410,20 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         refused,
         "shader replacements: folder read"
     );
+    if files.is_empty()
+        && !std::env::var_os("RAFX_ALLOW_EMPTY_SHADER_REPLACE").is_some_and(|v| v == "1")
+    {
+        tracing::error!(
+            folder = %dir.display(),
+            refused,
+            "shader replacements: folder contains no usable replacement shaders (usable=0); refusing to launch with unreplaced shaders"
+        );
+        return Err(format!(
+            "shader-replace folder `{}` contains no usable replacement shaders (usable=0, refused={refused}); \
+             extract the complete release archive including shader-replace or set RAFX_SHADER_REPLACE to a valid folder",
+            dir.display()
+        ));
+    }
     Ok(files)
 }
 
@@ -968,5 +982,17 @@ mod tests {
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn read_rejects_empty_shader_replace_folder() {
+        let dir = std::env::temp_dir().join(format!("rafx-empty-sr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let Err(err) = super::read(&dir) else {
+            panic!("empty shader-replace folder must fail cleanly");
+        };
+        assert!(err.contains("usable=0"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

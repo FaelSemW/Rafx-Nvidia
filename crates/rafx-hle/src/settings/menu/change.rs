@@ -267,12 +267,13 @@ fn commit_item(s: &mut State, item: Item, index: usize) -> bool {
 }
 
 pub(super) fn write_option(s: &mut State, o: usize, to: Option<usize>) {
+    let pick = to.map(super::super::PickValue::Choice);
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.wanted == pick {
         return;
     }
     let def = opt.def;
-    opt.wanted = to;
+    opt.wanted = pick;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     if let Err(e) = super::super::save(&s.path, &s.file.text()) {
@@ -283,11 +284,11 @@ pub(super) fn write_option(s: &mut State, o: usize, to: Option<usize>) {
     let opt = &mut s.opts[o];
     match opt.when(s.live) {
         When::Now | When::Reset if !def.target.in_block() => {
-            opt.running = to;
+            opt.running = pick;
             super::super::ours(def.target, to.map(|i| def.choices[i].value));
         }
         When::Now | When::Reset => {
-            opt.queued = Some(to);
+            opt.queued = Some(pick);
             super::super::QUEUED.store(true, Ordering::Release);
         }
         When::Start(why) => {
@@ -297,10 +298,10 @@ pub(super) fn write_option(s: &mut State, o: usize, to: Option<usize>) {
 }
 
 pub(super) fn current_choice_idx(o: &Opt) -> usize {
-    if let Some(i) = o.wanted {
+    if let Some(super::super::PickValue::Choice(i)) = o.wanted {
         return i;
     }
-    if let Some(v) = o.title
+    if let Some(v) = o.wanted_value().or(o.title)
         && let Some((i, _)) = o
             .def
             .choices

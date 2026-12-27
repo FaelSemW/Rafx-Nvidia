@@ -176,8 +176,10 @@ impl Runner {
             .env("RAFX_OVERLAY_OPACITY", settings.perf_opacity.clamp(40, 100).to_string())
             .env("RAFX_PANEL_SCALE", format!("{}%", settings.perf_scale.clamp(50, 175)))
             .env("RAFX_MENU_SCALE", format!("{}%", settings.menu_scale.clamp(75, 115)))
-            .env("RAFX_WEATHER_FIX", if settings.weather_fix { "1" } else { "0" })
-            .env("RAFX_D3D12_DRED", if settings.gpu_dred { "1" } else { "0" });
+            .env("RAFX_WEATHER_FIX", if settings.weather_fix { "1" } else { "0" });
+        if settings.gpu_dred {
+            command.env("RAFX_D3D12_DRED", "1");
+        }
         command
             .env("RAFX_PERF_OVERLAY", if settings.perf_visible { "mini" } else { "off" })
             .env("RAFX_PERF_LAYOUT", format!("{},{}", settings.perf_corner.value(), settings.perf_scale.clamp(50, 175)))
@@ -202,6 +204,10 @@ impl Runner {
         }
         if settings.lazy_pipelines {
             command.env("RAFX_LAZY_PIPELINES", "1");
+        }
+        command.env("RAFX_RT", settings.ray_tracing.env_value());
+        if let Some(val) = settings.rt_fast_trace.env_value() {
+            command.env("RAFX_RT_FAST_TRACE", val);
         }
         if let Some(val) = settings.async_compute.value() {
             command.env("RAFX_ASYNC_COMPUTE", val);
@@ -603,7 +609,10 @@ mod tests {
     fn play_command_maps_env_vars_cleanly() {
         use std::ffi::OsStr;
         use std::path::PathBuf;
-        use crate::settings::{DlssInt8Mode, InputKind, Resolution, Upscaler, UpscalerScale};
+        use crate::settings::{
+            DlssInt8Mode, InputKind, RayTracingMode, Resolution, RtFastTraceMode, Upscaler,
+            UpscalerScale,
+        };
 
         let mut settings = Settings::default();
         let dir = std::env::temp_dir().join(format!("rafx-runner-env-{}", std::process::id()));
@@ -622,6 +631,9 @@ mod tests {
         assert!(!envs_default.contains_key("RAFX_PROMPTS"));
         assert!(!envs_default.contains_key("RAFX_VIEW_HEAP"));
         assert!(!envs_default.contains_key("RAFX_WAIT_PIPELINES"));
+        assert!(!envs_default.contains_key("RAFX_D3D12_DRED"));
+        assert_eq!(envs_default.get("RAFX_RT").map(String::as_str), Some("hardware"));
+        assert!(!envs_default.contains_key("RAFX_RT_FAST_TRACE"));
 
         // Toggled options: tearing disabled, MFG unlocker DLL path, valid DLSS INT8 preset, XeSS + 16:10 res.
         settings.allow_tearing = false;
@@ -633,6 +645,8 @@ mod tests {
         settings.start.upscaler = Upscaler::Xess;
         settings.start.scale = UpscalerScale::UltraQuality;
         settings.start.resolution = Resolution::P1600;
+        settings.ray_tracing = RayTracingMode::Off;
+        settings.rt_fast_trace = RtFastTraceMode::All;
 
         let envs_custom: std::collections::HashMap<String, String> = super::Runner::build_play_command(&game, &settings)
             .get_envs()
@@ -647,6 +661,8 @@ mod tests {
         assert_eq!(envs_custom.get("RAFX_DLSS_INT8_FG").map(String::as_str), Some("0"));
         assert_eq!(envs_custom.get("RAFX_MFG_UNLOCKER").map(PathBuf::from).as_ref(), Some(&mfg_dll));
         assert_eq!(envs_custom.get("RAFX_RESOLUTION").map(String::as_str), Some("2560x1600"));
+        assert_eq!(envs_custom.get("RAFX_RT").map(String::as_str), Some("off"));
+        assert_eq!(envs_custom.get("RAFX_RT_FAST_TRACE").map(String::as_str), Some("all"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

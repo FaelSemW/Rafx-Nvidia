@@ -140,16 +140,10 @@ impl RafxApp {
         theme::apply_style(&cc.egui_ctx);
         let system = system::detect();
         if first_run {
-            // A card of 10 GB or less is the Series S profile's, as the docs say.
-            settings.console = if system.vram_mb() > 0 && system.vram_mb() <= 10 * 1024 {
-                settings::Console::SeriesS
-            } else {
-                settings::Console::SeriesX
-            };
-            let rec_budget = settings::recommended_stream_budget(settings.console, system.vram_mb());
-            if rec_budget > 0 {
-                settings.start.stream_budget = rec_budget;
-            }
+            // Keep Series X unlocked on all GPUs so Native/DLAA and full visuals remain
+            // available; `pager::auto_category_target` scales stream targets automatically on <= 10 GB cards.
+            settings.console = settings::Console::SeriesX;
+            settings.start.stream_budget = 0;
         }
         let game = match &settings.game_exe {
             Some(exe) if exe.is_file() && system::is_game_exe(exe) => GameState::Found(exe.clone()),

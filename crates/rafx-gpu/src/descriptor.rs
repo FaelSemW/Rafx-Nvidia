@@ -527,7 +527,7 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -535,6 +535,15 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
 });
+/// Incremented under [`VIEWS`] write lock whenever any table entry is retired
+/// (`forget` or `free_ownerless`) so thread-local `view_at` caches stay coherent.
+static VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const VIEW_AT_CACHE_SLOTS: usize = 64;
+
+thread_local! {
+    static VIEW_AT_CACHE: std::cell::RefCell<(u64, Vec<Option<(u32, u32, View)>>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -702,7 +711,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -905,20 +914,28 @@ impl Views {
         [i, self.list[i as usize].1]
     }
 
-    fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let (view, current) = &mut self.list[i as usize];
-        if *current != generation || self.index.get(view) != Some(&i) {
-            return;
-        }
-        self.index.remove(view);
-        *current = ((generation + 1) & GENERATIONS).max(1);
+    fn retire_entry(&mut self, i: u32, generation: u32) {
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.free.push(i);
         let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
         if ended.len() == ENDED_LOG {
             ended.pop_front();
         }
+        // (The count is given under the log's lock: the log's are in order.)
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        // Under the lock: a staged view made of the entry after this asks
+        // for its generation and finds the new one.
         stage::forgot(i, generation);
+    }
+
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let view = self.list[i as usize].0.clone();
+        if self.list[i as usize].1 != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.retire_entry(i, generation);
     }
 }
 
@@ -966,7 +983,7 @@ fn words_for(mut view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -980,7 +997,7 @@ fn words_for(mut view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1435,13 +1452,12 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1450,19 +1466,7 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
-        // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
-        // Under the lock: a staged view made of the entry after this asks
-        // for its generation and finds the new one.
-        stage::forgot(i, generation);
+        views.retire_entry(i, generation);
     }
 }
 
@@ -1471,9 +1475,37 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            if let Some(hit) = VIEW_AT_CACHE.with_borrow(|(cached_epoch, slots)| {
+                if *cached_epoch == epoch
+                    && let Some(Some((ci, cgen, view))) = slots.get((i as usize) & (VIEW_AT_CACHE_SLOTS - 1))
+                    && *ci == i
+                    && *cgen == generation
+                {
+                    return Some(view.clone());
+                }
+                None
+            }) {
+                return Some(hit);
+            }
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+            let read_epoch = VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            if *current != generation {
+                return None;
+            }
+            let cloned = view.clone();
+            drop(views);
+            VIEW_AT_CACHE.with_borrow_mut(|(cached_epoch, slots)| {
+                if slots.is_empty() {
+                    slots.resize_with(VIEW_AT_CACHE_SLOTS, || None);
+                } else if *cached_epoch != read_epoch {
+                    slots.fill(None);
+                }
+                *cached_epoch = read_epoch;
+                slots[(i as usize) & (VIEW_AT_CACHE_SLOTS - 1)] = Some((i, generation, cloned.clone()));
+            });
+            Some(cloned)
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -1998,5 +2030,18 @@ mod placed_view_tests {
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
+    }
+
+    #[test]
+    fn view_at_cache_invalidates_immediately_on_forget() {
+        let resource = 0xDEAD_BEEF_usize;
+        let sample = View::Shader(resource, None);
+        let [i, generation] = words_for(sample.clone());
+        assert_eq!(view_at(i, generation), Some(sample.clone()));
+        // Second call hits the thread-local cache without taking VIEWS lock.
+        assert_eq!(view_at(i, generation), Some(sample));
+        // Releasing the resource must invalidate the TLS cache immediately.
+        forget(resource);
+        assert_eq!(view_at(i, generation), None);
     }
 }

@@ -1009,7 +1009,9 @@ extern "system" fn present(
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    crate::host::settle_for_fence();
+    if std::env::var_os("RAFX_PRESENT_SETTLE").is_some_and(|v| v == "1") {
+        crate::host::settle_for_fence();
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

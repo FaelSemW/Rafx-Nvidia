@@ -68,12 +68,16 @@ pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const XESS: u32 = 3;
 /// Asked for: the default ([`ask_upscaler`]).
+/// Default internal render-to-output scale when neither `RAFX_UPSCALER_SCALE`
+/// nor `upscaler_mode` is set: `Quality` (two thirds, matching 720p at 1080p).
+pub const DEFAULT_SCALE: f64 = 2.0 / 3.0;
+
 const DEFAULT: u32 = u32::MAX;
 
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new((DEFAULT_SCALE as f32).to_bits());
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -147,14 +151,25 @@ static ASKED_SCALE_SET: AtomicBool = AtomicBool::new(false);
 /// (`+0x2219650`) on a Series S rendering at the output's size (Native /
 /// DLAA), so there a native scale is answered as Quality (0.667).
 fn asked_scale() -> f32 {
-    // Seed early startup sampler queries before settings initialize if
-    // `RAFX_UPSCALER=dlss` and `RAFX_UPSCALER_SCALE=quality`, without locking out
-    // subsequent `ask_scale()` / live F10 switches.
+    // Respect explicit `RAFX_UPSCALER_SCALE` on early startup queries before
+    // settings initialize, without locking out `ask_scale()` / live switches.
     if !ASKED_SCALE_SET.load(Relaxed)
-        && std::env::var("RAFX_UPSCALER_SCALE").as_deref() == Ok("quality")
-        && std::env::var("RAFX_UPSCALER").as_deref() == Ok("dlss")
+        && let Ok(val) = std::env::var("RAFX_UPSCALER_SCALE")
     {
-        return 2.0 / 3.0;
+        match val.trim().to_ascii_lowercase().as_str() {
+            "quality" => return 2.0 / 3.0,
+            "balanced" => return 0.58,
+            "performance" => return 0.5,
+            "ultra performance" | "ultra_performance" => return 1.0 / 3.0,
+            "ultra quality" | "ultra_quality" => return 0.77,
+            "native" => {
+                if crate::console::current() != crate::console::Console::SeriesS {
+                    return 1.0;
+                }
+                return 2.0 / 3.0;
+            }
+            _ => {}
+        }
     }
     let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
     if scale >= NATIVE && crate::console::current() == crate::console::Console::SeriesS {
@@ -1839,7 +1854,18 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{perf_quality, sanitize_pre_exposure};
+    use super::{ASKED_SCALE, ASKED_SCALE_SET, DEFAULT_SCALE, NATIVE, asked_scale, perf_quality, sanitize_pre_exposure};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn default_scale_is_quality_two_thirds() {
+        ASKED_SCALE.store((DEFAULT_SCALE as f32).to_bits(), Relaxed);
+        ASKED_SCALE_SET.store(false, Relaxed);
+        let s = asked_scale();
+        assert!((s - (2.0_f32 / 3.0_f32)).abs() < 1e-6);
+        assert!(s < NATIVE);
+        assert_eq!(perf_quality(s), 2);
+    }
 
     #[test]
     fn sanitize_pre_exposure_guards_non_finite_and_non_positive() {

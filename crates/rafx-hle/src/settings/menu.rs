@@ -200,7 +200,7 @@ pub(super) fn relevant_for_state(s: &State, key: &str) -> bool {
         {
             return o.def.choices[pending_idx].value;
         }
-        opt.and_then(|o| o.env.as_ref().map(|e| e.1).or_else(|| o.wanted.map(|i| o.def.choices[i].value)))
+        opt.and_then(|o| o.env.as_ref().map(|e| e.1).or_else(|| o.wanted_value()))
             .or_else(|| opt.and_then(|o| o.title))
             .unwrap_or(0.0)
     })

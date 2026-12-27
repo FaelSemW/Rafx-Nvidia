@@ -52,7 +52,10 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
 
     if held & FIRST_PERSON != 0 && s.menu.held & FIRST_PERSON == 0 {
         if let Some(o_idx) = option_idx(s, "first_person") {
-            let next = s.opts[o_idx].wanted.map_or(Some(1), |v| Some(1 - v.min(1)));
+            let next = match s.opts[o_idx].wanted {
+                Some(super::super::PickValue::Choice(i)) => Some(1 - i.min(1)),
+                _ => Some(1),
+            };
             change::write_option(s, o_idx, next);
             dirty = true;
         }

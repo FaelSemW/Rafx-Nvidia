@@ -2664,15 +2664,34 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+fn parse_dred_mode(value: Option<&std::ffi::OsStr>) -> (bool, bool) {
+    let Some(raw) = value else {
+        return (false, false);
+    };
+    let trimmed = raw.to_string_lossy().trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | "0" | "off" | "false" | "no" => (false, false),
+        "light" => (true, false),
+        "1" | "on" | "true" | "yes" | "full" => (true, true),
+        other => {
+            tracing::warn!(value = other, "RAFX_D3D12_DRED: unrecognized mode, enabling full DRED; use 0, 1 or light");
+            (true, true)
+        }
+    }
+}
+
+fn dred_mode() -> (bool, bool) {
+    static MODE: OnceLock<(bool, bool)> = OnceLock::new();
+    *MODE.get_or_init(|| parse_dred_mode(std::env::var_os("RAFX_D3D12_DRED").as_deref()))
+}
+
 pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RAFX_D3D12_DRED").is_some())
+    dred_mode().0
 }
 
 /// Native DRED can track progress without allocating marker strings per draw.
 fn dred_markers() -> bool {
-    static MARKERS: OnceLock<bool> = OnceLock::new();
-    *MARKERS.get_or_init(|| dred_on() && std::env::var_os("RAFX_D3D12_DRED").is_none_or(|v| v != "light"))
+    dred_mode().1
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -9865,7 +9884,7 @@ impl Host {
         };
         // Snapshot once so a budget change cannot move the wait threshold.
         // Send the complete submission and let the relay retire older lists.
-        let list_limit = if crate::cardmem::over_local_budget() { 64 } else { LATE_MOST };
+        let list_limit = if crate::cardmem::over_local_budget() { 128 } else { LATE_MOST };
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -12788,6 +12807,7 @@ impl HostList {
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
+    #[allow(dead_code)]
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work)));
     }
@@ -14471,6 +14491,10 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            let rt_unbuilt_drops = crate::rt::take_dropped_unbuilt();
+            if rt_unbuilt_drops > 0 {
+                tracing::info!(rt_unbuilt_drops, "host ray tracing: dispatches skipped due to unbuilt TLAS in interval");
+            }
             if dred_markers() && let Some(mem) = crate::cardmem::figures() {
                 tracing::info!(used_mib = mem.used >> 20, budget_mib = mem.budget >> 20,
                     system_mib = mem.system >> 20, "DRED local VRAM");
@@ -17025,5 +17049,19 @@ mod removal_tests {
         drop(busy_line);
         let _busy_trail = TRAIL.lock().unwrap();
         assert!(removal_context().contains("trail unavailable"));
+    }
+
+    #[test]
+    fn dred_env_treats_off_words_as_disabled_and_supports_light_mode() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_dred_mode(None), (false, false));
+        for off in ["", "0", " 0 ", "off", "OFF", "false", "no"] {
+            assert_eq!(parse_dred_mode(Some(OsStr::new(off))), (false, false), "{off:?}");
+        }
+        assert_eq!(parse_dred_mode(Some(OsStr::new("light"))), (true, false));
+        assert_eq!(parse_dred_mode(Some(OsStr::new("LIGHT"))), (true, false));
+        for on in ["1", "on", "true", "yes", "full"] {
+            assert_eq!(parse_dred_mode(Some(OsStr::new(on))), (true, true), "{on:?}");
+        }
     }
 }
