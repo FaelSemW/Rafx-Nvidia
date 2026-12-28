@@ -187,10 +187,4 @@ CLI direct usage (for automation / advanced users):
 | `xtask` | Asset policy enforcement (`xtask/src/policy.rs`) and Git hook helpers |
 | `docs` | Architecture notes, memory audits, troubleshooting, and [Asset Policy](docs/asset-policy.md) |
 
----
 
-## License & Credits
-
-- Licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)), except `crates/rafx-formats/src/bcpack-tables.bin` as noted in [docs/asset-policy.md](docs/asset-policy.md).
-- Built upon upstream **Rafx / VIctory** (`skuza-oss/vodka` / `TrustNo1-Coder/Rafx`), with title frame-rate/large-page adaptations credited to `lewisdoesstuff/qfv` and all contributors listed in [CREDITS.md](CREDITS.md) and [ORIGEM.md](ORIGEM.md).
-- Not affiliated with, endorsed by, or associated with Microsoft, NVIDIA, AMD, Intel, Sanrio, or any game developer or publisher.
