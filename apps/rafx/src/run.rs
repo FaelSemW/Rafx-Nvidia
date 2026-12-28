@@ -291,6 +291,31 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Title CPU hooks (`ctx_clear`, `insertq`, optional `stream_late`), `vram_budget`, and
+    // the 6 upstream crash/race fixes (adapted from `lewisdoesstuff/qfv`, GPL-3.0-or-later).
+    // Safe alongside existing `rafx` hooks (zero RVA overlap; byte-checked before patching).
+    // SAFETY: image stays mapped and no title threads run yet.
+    unsafe {
+        rafx_loader::title_hooks::install_asked(
+            image.base(),
+            image.info().size_of_image as usize,
+            &hash,
+        );
+        rafx_loader::frame_rate::apply_asked(
+            image.base(),
+            image.info().size_of_image as usize,
+        );
+    }
+    if rafx_loader::title_hooks::vram_budget::wanted() {
+        use rafx_loader::title_hooks::vram_budget::{Reading, reading};
+        rafx_gpu::cardmem::on_card_memory(|r| {
+            reading(r.map(|f| Reading {
+                demoted: f.demoted,
+                room: f.room,
+                capacity: f.capacity,
+            }));
+        });
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -361,9 +386,29 @@ fn bvh_builder(image: &rafx_loader::LoadedImage, hash: &str) -> Result<()> {
 /// the two missing is said, and with neither the title is left as it is.
 fn dlss(hash: &str, image: &rafx_loader::LoadedImage) -> Result<bool> {
     use rafx_hle::dlss;
+    const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = rafx_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    let imports = [
+        ("ffxCreateContext", dlss::create_context as *const () as usize),
+        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
+        ("ffxDispatch", dlss::dispatch as *const () as usize),
+        ("ffxQuery", dlss::query as *const () as usize),
+    ];
     if !dlss::wanted() {
-        if let Some(mode) = mode {
+        // When `RAFX_UPSCALER=off` on Series S, still bridge `amd_fidelityfx_loader_xbox`
+        // to PC FidelityFX (`RAFX_FSR_PATH` / `RAFX_FIDELITYFX_DIR`) if present so the
+        // title's native FSR4 path renders cleanly at native 1280x720 -> 1920x1080.
+        if let Some(mode) = mode
+            && !imports.iter().any(|(symbol, _)| image.bound_import(DLL, symbol).is_none())
+            && let Ok(line) = rafx_hle::fsr::prepare()
+        {
+            println!("dlss           FSR (native FidelityFX path): {line}");
+            for (symbol, entry) in imports {
+                image.hook_import(DLL, symbol, entry)?;
+                tracing::debug!("hook: {symbol} (native Series S FSR path)");
+            }
+            crate::hooks::upscaler_mode(image.base(), &mode);
+        } else if let Some(mode) = mode {
             crate::hooks::upscaler_fallback(image.base(), &mode);
         }
         return Ok(false);
@@ -372,17 +417,10 @@ fn dlss(hash: &str, image: &rafx_loader::LoadedImage) -> Result<bool> {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
     };
-    const DLL: &str = "amd_fidelityfx_loader_xbox";
     let Some(mode) = mode else {
         not_used("no hooks for this build (the upscaler's pick)");
         return Ok(false);
     };
-    let imports = [
-        ("ffxCreateContext", dlss::create_context as *const () as usize),
-        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
-        ("ffxDispatch", dlss::dispatch as *const () as usize),
-        ("ffxQuery", dlss::query as *const () as usize),
-    ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
         return Ok(false);

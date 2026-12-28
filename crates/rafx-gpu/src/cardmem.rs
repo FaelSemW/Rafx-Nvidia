@@ -454,4 +454,122 @@ mod tests {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16);
     }
+
+    #[test]
+    fn wddm_books_detects_demotion_and_ignores_pc_native_allocations() {
+        const MB: u64 = 1 << 20;
+        let mut books = WddmBooks::default();
+        let quiet = books.judge(
+            [12_000 * MB, 6_000 * MB, 0, 0],
+            [16_000 * MB, 1_100 * MB, 0, 0],
+            (5_600 * MB, 1_000 * MB),
+            (5_600 * MB, 1_000 * MB),
+        );
+        assert_eq!(quiet.demoted, 0);
+        // Intentional PC-RAM growth (e.g. upload ring) is subtracted before judging spill.
+        let pc_grow = books.judge(
+            [12_000 * MB, 6_000 * MB, 0, 0],
+            [16_000 * MB, 1_700 * MB, 0, 0],
+            (5_600 * MB, 1_600 * MB),
+            (5_600 * MB, 1_600 * MB),
+        );
+        assert_eq!(pc_grow.demoted, 0);
+        // Genuine WDDM demotion: local drops & room tight while NonLocal jumps over PC baseline.
+        let spill = books.judge(
+            [6_200 * MB, 6_000 * MB, 0, 0],
+            [16_000 * MB, 2_700 * MB, 0, 0],
+            (6_000 * MB, 1_600 * MB),
+            (6_000 * MB, 1_600 * MB),
+        );
+        assert_eq!(spill.demoted, 1_000 * MB);
+        assert_eq!(spill.room, 200 * MB);
+    }
+}
+
+/// DXGI local/non-local residency snapshot reported every 250 ms to the
+/// title's streaming VRAM budget hook (`rafx_loader::title_hooks::vram_budget`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CardMemoryReading {
+    pub demoted: u64,
+    pub room: u64,
+    pub capacity: u64,
+}
+
+#[derive(Debug, Default)]
+struct WddmBooks {
+    own: Option<i64>,
+    last_card: Option<u64>,
+    extra: u64,
+    spilled: bool,
+}
+
+impl WddmBooks {
+    fn judge(
+        &mut self,
+        own: [u64; 4],
+        shared: [u64; 4],
+        before: (u64, u64),
+        after: (u64, u64),
+    ) -> CardMemoryReading {
+        const MB: u64 = 1 << 20;
+        const DEMOTED_MIN: u64 = 32 * MB;
+        const FULL_ROOM: u64 = 384 * MB;
+
+        let (card_after, pc_after) = after;
+        let own_delta = own[1] as i64 - card_after as i64;
+        let room = own[0].saturating_sub(own[1]);
+        let elsewhere = shared[1].saturating_sub(pc_after.max(before.1));
+        self.extra = self.extra.min(elsewhere);
+        let over = elsewhere - self.extra;
+        let fell = self
+            .own
+            .is_some_and(|o| o - own_delta >= (DEMOTED_MIN / 2) as i64);
+        self.spilled = over >= DEMOTED_MIN && (self.spilled || fell || room < FULL_ROOM);
+        let demoted = if self.spilled { over } else { 0 };
+        let quiet = |was: u64| was.abs_diff(card_after) < 16 * MB;
+        if !self.spilled && quiet(before.0) && self.last_card.is_none_or(quiet) {
+            self.own = Some(self.own.map_or(own_delta, |o| o.max(own_delta)));
+            if room >= FULL_ROOM {
+                self.extra = elsewhere;
+            }
+        }
+        self.last_card = Some(card_after);
+        CardMemoryReading {
+            demoted,
+            room,
+            capacity: card_after.saturating_sub(demoted) + room,
+        }
+    }
+}
+
+/// Polls DXGI local/non-local residency 4 times a second and forwards readings
+/// to `listener`. Adapted from `lewisdoesstuff/qfv` (`victory-vk/src/mem/wddm.rs`, GPL-3.0-or-later).
+pub fn on_card_memory(listener: fn(Option<CardMemoryReading>)) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("rafx-wddm-poll".into())
+            .spawn(move || {
+                let mut books = WddmBooks::default();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let a_before = crate::hostmem::now();
+                    let before = (
+                        a_before.total(crate::hostmem::Place::Card),
+                        a_before.total(crate::hostmem::Place::Pc),
+                    );
+                    let reading = crate::host::host()
+                        .and_then(|h| h.video_memory_groups())
+                        .map(|[own, shared]| {
+                            let a_after = crate::hostmem::now();
+                            let after = (
+                                a_after.total(crate::hostmem::Place::Card),
+                                a_after.total(crate::hostmem::Place::Pc),
+                            );
+                            books.judge(own, shared, before, after)
+                        });
+                    listener(reading);
+                }
+            });
+    });
 }

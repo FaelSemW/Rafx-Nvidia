@@ -315,6 +315,27 @@ pub fn provider(context: &mut Context) -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
 }
 
+fn resolve_fsr_dir() -> Result<std::path::PathBuf, String> {
+    for var in ["RAFX_FSR_PATH", "RAFX_FIDELITYFX_DIR"] {
+        if let Ok(p) = std::env::var(var) {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                return Ok(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        for candidate in [parent.join("fsr"), parent.to_path_buf()] {
+            if candidate.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("RAFX_FSR_PATH and RAFX_FIDELITYFX_DIR unset (the folder of amd_fidelityfx_loader_dx12.dll)".to_owned())
+}
+
 /// Loads the runtime from `RAFX_FSR_PATH` once the host device is made.
 /// Ok: the line to print, with the versions offered on this device; Err:
 /// why FSR is not there. Calling again returns the first answer.
@@ -326,11 +347,11 @@ pub fn prepare() -> Result<String, String> {
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("RAFX_FSR_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("RAFX_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+    let folder = resolve_fsr_dir()?;
+    let path = format!(
+        r"{}\amd_fidelityfx_loader_dx12.dll",
+        folder.to_string_lossy().trim_end_matches(['\\', '/'])
+    );
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.

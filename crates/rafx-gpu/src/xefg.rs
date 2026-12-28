@@ -184,6 +184,16 @@ pub(crate) fn status() -> Option<(String, u32)> {
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
+/// Whether XeSS FG is actively generating interpolated frames.
+pub(crate) fn is_generating() -> bool {
+    SHOWN_EACH.load(Relaxed) > 1
+}
+
+/// Cumulative XeSS FG generated frames observed since launch.
+pub(crate) fn generated_total() -> u64 {
+    GENERATED.load(Relaxed)
+}
+
 /// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
 /// GPUs at 2x), returns `(requested, active)`.
 pub(crate) fn capped() -> Option<(u32, u32)> {

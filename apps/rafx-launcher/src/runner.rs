@@ -202,13 +202,7 @@ impl Runner {
         if let Some(locale) = settings.game_language.locale_tag() {
             command.env("RAFX_GAME_LANGUAGE", locale);
         }
-        if settings.lazy_pipelines {
-            command.env("RAFX_LAZY_PIPELINES", "1");
-        }
-        command.env("RAFX_RT", settings.ray_tracing.env_value());
-        if let Some(val) = settings.rt_fast_trace.env_value() {
-            command.env("RAFX_RT_FAST_TRACE", val);
-        }
+        command.env("RAFX_RT", "hardware");
         if let Some(val) = settings.async_compute.value() {
             command.env("RAFX_ASYNC_COMPUTE", val);
         }
@@ -610,8 +604,7 @@ mod tests {
         use std::ffi::OsStr;
         use std::path::PathBuf;
         use crate::settings::{
-            DlssInt8Mode, InputKind, RayTracingMode, Resolution, RtFastTraceMode, Upscaler,
-            UpscalerScale,
+            DlssInt8Mode, InputKind, Resolution, Upscaler, UpscalerScale,
         };
 
         let mut settings = Settings::default();
@@ -645,8 +638,6 @@ mod tests {
         settings.start.upscaler = Upscaler::Xess;
         settings.start.scale = UpscalerScale::UltraQuality;
         settings.start.resolution = Resolution::P1600;
-        settings.ray_tracing = RayTracingMode::Off;
-        settings.rt_fast_trace = RtFastTraceMode::All;
 
         let envs_custom: std::collections::HashMap<String, String> = super::Runner::build_play_command(&game, &settings)
             .get_envs()
@@ -661,8 +652,9 @@ mod tests {
         assert_eq!(envs_custom.get("RAFX_DLSS_INT8_FG").map(String::as_str), Some("0"));
         assert_eq!(envs_custom.get("RAFX_MFG_UNLOCKER").map(PathBuf::from).as_ref(), Some(&mfg_dll));
         assert_eq!(envs_custom.get("RAFX_RESOLUTION").map(String::as_str), Some("2560x1600"));
-        assert_eq!(envs_custom.get("RAFX_RT").map(String::as_str), Some("off"));
-        assert_eq!(envs_custom.get("RAFX_RT_FAST_TRACE").map(String::as_str), Some("all"));
+        assert_eq!(envs_custom.get("RAFX_RT").map(String::as_str), Some("hardware"));
+        assert!(!envs_custom.contains_key("RAFX_LAZY_PIPELINES"));
+        assert!(!envs_custom.contains_key("RAFX_RT_FAST_TRACE"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

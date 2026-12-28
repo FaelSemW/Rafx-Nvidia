@@ -736,6 +736,35 @@ fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
     ask_run(b, covered);
 }
 
+/// Expands kernel `GetWriteWatch` addresses into sorted `(64 KiB page, 4 KiB bitmask)`
+/// entries. When `gran > PAGE` (e.g. `2 MiB` large pages), every `64 KiB` page inside
+/// `[at, at + gran)` is marked completely dirty (`u16::MAX`) because Windows resets the
+/// entire large page's dirty bit on `WRITE_WATCH_FLAG_RESET`.
+fn expand_write_watch_pages(found: &[usize], gran: usize, max_pages: usize) -> Vec<(usize, u16)> {
+    let gran_pages = (gran / PAGE).max(1);
+    let mut dedup: Vec<(usize, u16)> = Vec::with_capacity((found.len() * gran_pages).min(max_pages));
+    let mut push_page = |page: usize, bit: u16| match dedup.last_mut() {
+        Some((prev_page, mask)) if *prev_page == page => *mask |= bit,
+        _ => dedup.push((page, bit)),
+    };
+    for &at in found {
+        let page = at / PAGE;
+        if gran_pages > 1 {
+            for p in page..page + gran_pages {
+                push_page(p, u16::MAX);
+            }
+        } else {
+            let bit = if gran >= PAGE {
+                u16::MAX
+            } else {
+                1u16 << ((at % PAGE) / KERNEL_PAGE)
+            };
+            push_page(page, bit);
+        }
+    }
+    dedup
+}
+
 /// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for page range `[first, last)`
 /// while caller holds `lock_write_watch(first * PAGE, last * PAGE)`.
 fn query_write_watch_locked(
@@ -790,19 +819,7 @@ fn query_write_watch_locked(
             return (true, Vec::new());
         }
         let gran = granularity as usize;
-        let mut dedup: Vec<(usize, u16)> = Vec::with_capacity(count.min(max_pages));
-        for &at in &found[..count] {
-            let page = at / PAGE;
-            let bit = if gran >= PAGE {
-                u16::MAX
-            } else {
-                1u16 << ((at % PAGE) / KERNEL_PAGE)
-            };
-            match dedup.last_mut() {
-                Some((prev_page, mask)) if *prev_page == page => *mask |= bit,
-                _ => dedup.push((page, bit)),
-            }
-        }
+        let dedup = expand_write_watch_pages(&found[..count], gran, max_pages);
         trim_found(found, stale);
         (false, dedup)
     });
@@ -3731,5 +3748,23 @@ mod watch_tests {
         h_prot.join().expect("protect thread panicked");
         assert!(p_done.load(Ordering::Acquire));
         assert!(!writable(view.base) && accessible(view.base, false));
+    }
+
+    #[test]
+    fn expand_write_watch_pages_handles_4k_64k_and_2m_granularity() {
+        let p0 = 0x100usize;
+        let base = p0 * PAGE;
+        assert_eq!(
+            expand_write_watch_pages(&[base, base + 2 * KERNEL_PAGE, base + PAGE], KERNEL_PAGE, 8),
+            vec![(p0, 0b0101), (p0 + 1, 0b0001)]
+        );
+        assert_eq!(
+            expand_write_watch_pages(&[base], PAGE, 8),
+            vec![(p0, u16::MAX)]
+        );
+        let expanded = expand_write_watch_pages(&[base], 2 * 1024 * 1024, 64);
+        assert_eq!(expanded.len(), 32);
+        assert_eq!(expanded[0], (p0, u16::MAX));
+        assert_eq!(expanded[31], (p0 + 31, u16::MAX));
     }
 }
