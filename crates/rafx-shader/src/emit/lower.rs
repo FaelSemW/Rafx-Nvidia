@@ -27,9 +27,6 @@ pub(super) mod intersect;
 /// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
 #[path = "rayquery.rs"]
 mod rayquery;
-/// Generic IR-level DXR 1.1 `RayQuery` lifter for BVH traversal loops, a child module likewise.
-#[path = "rq.rs"]
-mod rq;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
@@ -310,8 +307,6 @@ pub(crate) struct Lowered {
     pub mesh_shape: Option<super::meshexact::Shape>,
     /// `RAFX_F16_NATIVE` active: the 16-bit float narrowings, by producing operation.
     pub f16_sites: super::f16native::Sites,
-    /// Lifted traversal queries read structure descriptors dynamically from the view heap (`t253`).
-    pub heap_structures: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -789,28 +784,12 @@ impl UniformJoins {
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = rafx_tracy::zone!("shader: lower");
     let shared = Shared::of(parts);
-    let rq = rq::analyze(parts);
-    if !rq.is_active() {
-        return lower_with(parts, &shared, &rq);
-    }
-    match lower_with(parts, &shared, &rq) {
-        Ok(l) => Ok(l),
-        Err(e) => {
-            if std::env::var_os("RAFX_HW_RT_WHY").is_some_and(|v| v != "0") {
-                eprintln!("HWRT-LOWER-FALLBACK: {}", rq::lowering_refused(&e));
-            }
-            lower_with(parts, &shared, &rq::Plan::default())
-        }
-    }
-}
-
-fn lower_with(parts: &Parts, shared: &Shared, rq: &rq::Plan) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, shared, &bad, &ask, &together, &wavewise, rq.clone()).run() {
+        match Lower::new(parts, &shared, &bad, &ask, &together, &wavewise).run() {
             Ok(l) if l.mesh_class.is_some() && !super::meshexact::forced() => {
                 meshcounts::settled(parts, &l);
                 return Ok(l);
@@ -1468,11 +1447,6 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
-    /// Lifted BVH traversal queries (`rq.rs`).
-    rq: rq::Plan,
-    rq_handles: HashMap<usize, V>,
-    rq_merge_phis: HashMap<usize, V>,
-    rq_traced: HashMap<usize, V>,
     /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
@@ -3532,7 +3506,6 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
-        rq: rq::Plan,
     ) -> Self {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
@@ -3561,16 +3534,7 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH;
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
-        let rq_ref = &rq;
-        let insts = || {
-            p.blocks.iter().enumerate().flat_map(move |(b, blk)| {
-                blk.insts
-                    .iter()
-                    .enumerate()
-                    .filter(move |&(i, _)| !rq_ref.is_eliminated(b, i))
-                    .map(|(_, i)| i)
-            })
-        };
+        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -3593,12 +3557,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            let live_lds = !rq_ref.is_active()
-                || insts().any(|i| {
-                    matches!(i.fields, Fields::Ds { .. })
-                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
-                });
-            s.lds_dwords = if live_lds { cs.lds_bytes() / 4 } else { 0 };
+            s.lds_dwords = cs.lds_bytes() / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -3618,7 +3577,7 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || (!rq_ref.is_active() && lane_constant_masks(x.st))
+            }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
@@ -3640,7 +3599,7 @@ impl<'a> Lower<'a> {
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
-                }) || (!rq_ref.is_active() && lane_constant_masks(x.st))
+                }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
@@ -3665,10 +3624,8 @@ impl<'a> Lower<'a> {
                     if let Some(all) = every {
                         let within = |blocks: &[bool]| {
                             p.blocks.iter().enumerate().all(|(b, blk)| {
-                                blk.insts.iter().enumerate().all(|(k, inst)| {
-                                    !lds(inst)
-                                        || rq_ref.is_eliminated(b, k)
-                                        || blocks.get(b).copied().unwrap_or(false)
+                                blk.insts.iter().all(|inst| {
+                                    !lds(inst) || blocks.get(b).copied().unwrap_or(false)
                                 })
                             })
                         };
@@ -3710,13 +3667,7 @@ impl<'a> Lower<'a> {
                             // (the blocks whose LDS accesses not every lane runs: with the
                             // branches around them taken wave-wide they get their barriers)
                             for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false)
-                                    && blk
-                                        .insts
-                                        .iter()
-                                        .enumerate()
-                                        .any(|(k, i)| !rq_ref.is_eliminated(b, k) && lds(i))
-                                {
+                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
                                     need(b);
                                 }
                             }
@@ -3748,17 +3699,7 @@ impl<'a> Lower<'a> {
                                     let most = p
                                         .blocks
                                         .iter()
-                                        .enumerate()
-                                        .map(|(b, blk)| {
-                                            blk.insts
-                                                .iter()
-                                                .enumerate()
-                                                .filter(|&(k, i)| {
-                                                    !rq_ref.is_eliminated(b, k)
-                                                        && i.name() == "v_readlane_b32"
-                                                })
-                                                .count()
-                                        })
+                                        .map(|blk| blk.insts.iter().filter(|i| i.name() == "v_readlane_b32").count())
                                         .max()
                                         .unwrap_or(0) as u32;
                                     if most > 1 {
@@ -4014,10 +3955,6 @@ impl<'a> Lower<'a> {
             round16: &shared.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
-            rq,
-            rq_handles: HashMap::new(),
-            rq_merge_phis: HashMap::new(),
-            rq_traced: HashMap::new(),
             user_zero: None,
             user_zero_loading: false,
             mesh_mode,
@@ -4663,9 +4600,6 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
-            if self.rq.skipped_blocks.contains(&b) {
-                continue;
-            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -4675,16 +4609,6 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
-            if self.rq.by_header.contains_key(&b) {
-                self.emit_ray_query(b)?;
-                continue;
-            }
-            if let Some(mids) = self.rq.merged_by_block.get(&b).cloned() {
-                for midx in mids {
-                    let v = self.s.m.phi(self.cur, self.s.t.i32);
-                    self.rq_merge_phis.insert(midx, v);
-                }
-            }
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
@@ -4787,7 +4711,6 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
-        let heap_structures = self.s.heap_structures;
         let dxil = {
             let _zone = rafx_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4809,7 +4732,6 @@ impl<'a> Lower<'a> {
             mesh_class: self.mesh_class,
             mesh_shape,
             f16_sites: std::mem::take(&mut self.f16_sites),
-            heap_structures,
         })
     }
 
@@ -8482,20 +8404,6 @@ impl<'a> Lower<'a> {
         self.cur_inst = i;
         let name = inst.name();
         self.cur_site = (b, i);
-        if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
-            let k = self.s.m.i32(val);
-            for &(r, w) in &inst.writes {
-                if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
-                    self.vals.insert(w, Val::I32(k));
-                }
-            }
-            return Ok(());
-        }
-        if self.rq.attr_loads.contains_key(&(b, i)) {
-            return self
-                .emit_rq_attr_load(b, i)
-                .map_err(|w| unsupported(offset, w));
-        }
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -16064,9 +15972,6 @@ impl<'a> Lower<'a> {
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
-                    continue;
-                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let mut x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
@@ -16089,9 +15994,6 @@ impl<'a> Lower<'a> {
             let phi = &p.blocks[b].phis[i];
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
-                    continue;
-                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self.made.get(&phi.args[n]).copied().ok_or_else(|| {
@@ -16121,9 +16023,6 @@ impl<'a> Lower<'a> {
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
-                    continue;
-                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
@@ -16219,9 +16118,6 @@ impl<'a> Lower<'a> {
             let phi = &p.blocks[b].phis[i];
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
-                    continue;
-                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let Some(&x) = self.free.get(&phi.args[n]) else {
@@ -16230,21 +16126,6 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
-        }
-        for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {
-            let mq = &self.rq.merged_queries[midx];
-            let b = mq.merge_block;
-            let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
-                    continue;
-                }
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
-                incoming.push((self.s.m.i32(tag), qb));
-            }
-            self.s.m.set_phi(phi_v, incoming);
         }
         Ok(())
     }

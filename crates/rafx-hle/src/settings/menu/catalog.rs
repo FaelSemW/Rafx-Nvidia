@@ -255,8 +255,6 @@ options! {
             .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
-        "neural_rendering" => row("Neural rendering",
-            "Compatibility flag preserved from benchmark configurations (off by default)."),
     }
     SMOOTHNESS("Smoothness and response") {
         "frame_generation" => row("Frame generation",
@@ -487,7 +485,6 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "nis") => "NIS",
         (_, "off") => "Off",
         (_, "on") => "On",
-        (_, "uncapped") => "Uncapped",
         (_, "boost") => "Boost",
         (_, "full") => "Full",
         (_, "native") => "Native",

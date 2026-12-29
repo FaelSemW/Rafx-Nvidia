@@ -164,14 +164,13 @@ pub const GAME_SETTINGS: &[SettingMeta] = &[
     pic("hdr_black_level", InGameTab::Display, "HDR black level", "Shadow darkness curve in HDR (default 50).", HDR_LEVELS, EffectTiming::Now, None),
     pic("hdr_brightness", InGameTab::Display, "HDR brightness", "Overall picture brightness in HDR (default 50).", HDR_LEVELS, EffectTiming::Now, None),
     pic("hdr_paper_white", InGameTab::Display, "HDR HUD brightness", "Brightness of HUD, menus, and overlays in HDR in nits (default 150).", HDR_WHITE, EffectTiming::Now, Some("RAFX_HDR_PAPER_WHITE")),
-    pic("frame_rate", InGameTab::Display, "Frame-rate cap", "Target FPS cap and game clock step.", &["20", "30", "40", "60", "75", "90", "120", "144", "240", "uncapped"], EffectTiming::Now, Some("RAFX_FRAME_RATE")),
+    pic("frame_rate", InGameTab::Display, "Frame-rate cap", "Target FPS cap and game clock step.", &["20", "30", "40", "60"], EffectTiming::Now, Some("RAFX_FRAME_RATE")),
     pic("sync_interval", InGameTab::Display, "Sync interval", "Display refresh divisor when FPS cap is 0.", &["1", "2", "3", "4"], EffectTiming::Reset, None),
     pic("upscaler", InGameTab::Display, "Upscaler", "NVIDIA DLSS, AMD FSR, Intel XeSS, or title default.", &["off", "dlss", "fsr", "xess"], EffectTiming::Reset, Some("RAFX_UPSCALER")),
     pic("upscaler_mode", InGameTab::Display, "Upscaler mode", "Internal render scale for DLSS / FSR / XeSS.", &["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"], EffectTiming::Reset, Some("RAFX_UPSCALER_SCALE")),
     pic("upscaler_sharpening", InGameTab::Display, "Upscaler sharpening", "Sharpening strength from off to 1.0.", SHARPEN_STEPS, EffectTiming::Now, Some("RAFX_SHARPENING")),
     pic("upscaler_sharpener", InGameTab::Display, "DLSS sharpener", "Sharpening filter for DLSS: RCAS (default) or CAS.", &["rcas", "cas"], EffectTiming::Now, Some("RAFX_SHARPENER")),
     pic("ray_reconstruction", InGameTab::Display, "Ray Reconstruction", "DLSS RR denoiser (requires nvngx_dlssd.dll).", SWITCH, EffectTiming::Now, Some("RAFX_RR")),
-    pic("neural_rendering", InGameTab::Display, "Neural rendering", "Compatibility flag (off by default).", SWITCH, EffectTiming::Start, None),
     pic("frame_generation", InGameTab::Display, "Frame generation", "Generated frames multiplier (requires DLSS, FSR, or XeSS).", &["off", "2x", "3x", "4x"], EffectTiming::Now, Some("RAFX_FRAME_GENERATION")),
     pic("frame_generator", InGameTab::Display, "Frame generator", "Backend generating intermediate frames.", &["dlss", "fsr", "xess"], EffectTiming::Now, Some("RAFX_FRAME_GENERATOR")),
     pic("reflex", InGameTab::Display, "NVIDIA Reflex", "Low-latency synchronization on NVIDIA GPUs.", &["off", "on", "boost"], EffectTiming::Now, Some("RAFX_REFLEX")),
@@ -203,7 +202,7 @@ pub const GAME_SETTINGS: &[SettingMeta] = &[
     pic("right_stick_curve", InGameTab::Controls, "Right stick curve", "Quadratic softens fine right-stick camera aim.", STICK_CURVES, EffectTiming::Now, None),
 
     // --- Engine / Untested overrides ----------------------------------------
-    eng("desired_fps", "Desired frame rate", "Target FPS hint stored in settings block.", &["30", "40", "60", "75", "90", "120", "144", "240"], EffectTiming::Now),
+    eng("desired_fps", "Desired frame rate", "Target FPS hint stored in settings block.", &["30", "40", "60"], EffectTiming::Now),
     eng("directional_shadow_quality", "Sun shadow quality", "Quality of sun directional shadows.", QUALITY, EffectTiming::Reset),
     eng("global_illumination_quality", "Global illumination quality", "Quality of ray-traced / indirect global illumination.", QUALITY, EffectTiming::Reset),
     eng("graphics_quality_preset", "Graphics quality preset", "Internal engine preset index (0 to 3).", ZERO_TO_THREE, EffectTiming::Now),
@@ -524,6 +523,22 @@ impl SettingsIni {
         self.apply_preset_entries(BALANCED)
     }
 
+    /// Applies an 8 GB VRAM-friendly Ray Tracing preset prioritizing stable frame times.
+    pub fn apply_preset_rt_optimized(&mut self) -> Result<(), String> {
+        const RT_OPTIMIZED: &[(&str, &str)] = &[
+            ("bvh_quality", "medium"),
+            ("rt_directional_shadows", "low"),
+            ("rt_local_shadows", "low"),
+            ("rt_lod_light_shadows", "on"),
+            ("rt_dynamic_shadows", "on"),
+            ("reflection_quality", "medium"),
+            ("lighting_quality", "medium"),
+            ("global_illumination_quality", "low"),
+            ("shadow_soft_shadows", "medium"),
+        ];
+        self.apply_preset_entries(RT_OPTIMIZED)
+    }
+
     fn apply_preset_entries(&mut self, entries: &[(&str, &str)]) -> Result<(), String> {
         self.ensure_preset_backup()?;
         for (k, v) in entries {
@@ -645,17 +660,11 @@ impl OverlayIni {
 }
 
 pub fn fps_cap_from_ini(v: &str) -> Option<settings::FpsCap> {
-    match v.trim().to_ascii_lowercase().as_str() {
+    match v.trim() {
         "default" => Some(settings::FpsCap::Title),
         "30" => Some(settings::FpsCap::Fps30),
         "40" => Some(settings::FpsCap::Fps40),
         "60" => Some(settings::FpsCap::Fps60),
-        "75" => Some(settings::FpsCap::Fps75),
-        "90" => Some(settings::FpsCap::Fps90),
-        "120" => Some(settings::FpsCap::Fps120),
-        "144" => Some(settings::FpsCap::Fps144),
-        "240" => Some(settings::FpsCap::Fps240),
-        "uncapped" | "unlimited" | "0" => Some(settings::FpsCap::Uncapped),
         _ => None,
     }
 }
@@ -1160,5 +1169,28 @@ mod tests {
         assert!(text.contains("# Live hotkeys:"));
         assert!(text.contains("MoveUp = I"));
         assert!(text.contains("InvertY = 1"));
+    }
+
+    #[test]
+    fn rt_8gb_preset_sets_expected_rt_and_lighting_keys() {
+        let dir = std::env::temp_dir().join(format!("rafx-rt8gb-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        let mut ini = SettingsIni::from_text(path, "", false);
+
+        ini.apply_preset_rt_optimized().unwrap();
+        assert_eq!(ini.get("bvh_quality"), "medium");
+        assert_eq!(ini.get("rt_directional_shadows"), "low");
+        assert_eq!(ini.get("rt_local_shadows"), "low");
+        assert_eq!(ini.get("rt_lod_light_shadows"), "on");
+        assert_eq!(ini.get("rt_dynamic_shadows"), "on");
+        assert_eq!(ini.get("reflection_quality"), "medium");
+        assert_eq!(ini.get("lighting_quality"), "medium");
+        assert_eq!(ini.get("global_illumination_quality"), "low");
+        assert_eq!(ini.get("shadow_soft_shadows"), "medium");
+        assert!(ini.has_preset_backup);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

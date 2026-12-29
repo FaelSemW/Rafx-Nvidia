@@ -22,8 +22,6 @@
 //!    on, pass every thread start and end on to the attached images.
 
 pub mod callhook;
-pub mod frame_rate;
-pub mod title_hooks;
 mod console_insn;
 mod crash;
 mod detour;

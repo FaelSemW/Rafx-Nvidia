@@ -207,27 +207,11 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(ReplacementHash::parse(hash)?, stage))
 }
 
-/// Reads replacement shaders only when `RAFX_SHADER_REPLACE` names an explicit folder;
-/// when unset (or empty/`0`/`off`/`none`), logs `"shader replacements: off (native DXIL mode)"`
-/// and runs all shaders natively with zero replacements.
+/// Reads the folder, once. Called at the start of `rafx run` and
+/// `translate`, before any program is translated; each stops on the error,
+/// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER
-        .get_or_init(|| match std::env::var_os("RAFX_SHADER_REPLACE") {
-            Some(dir) if !is_off(&dir) => read(Path::new(&dir)),
-            _ => {
-                tracing::info!("shader replacements: off (native DXIL mode)");
-                Ok(HashMap::new())
-            }
-        })
-        .as_ref()
-        .map(|_| ())
-        .map_err(Clone::clone)
-}
-
-fn is_off(val: &std::ffi::OsStr) -> bool {
-    let s = val.to_string_lossy();
-    let t = s.trim();
-    t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none")
+    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -282,6 +266,27 @@ pub(crate) fn identity() -> [u8; 32] {
             }
         }
         *hash.finalize().as_bytes()
+    })
+}
+
+/// The replacements' folder: `RAFX_SHADER_REPLACE` when set, else the
+/// first that exists of `<executable's folder>\shader-replace` and
+/// `<executable's folder>\..\..\shader-replace`.
+fn folder() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("RAFX_SHADER_REPLACE") {
+        return Ok(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
+    let at = exe.parent().unwrap_or(Path::new("."));
+    let looked: Vec<PathBuf> =
+        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
+        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
+        format!(
+            "no replacement shaders: none of these folders exists: {} (RAFX_SHADER_REPLACE=<folder> names another)",
+            looked.join(", ")
+        )
     })
 }
 
@@ -768,7 +773,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
-    host.heap_structures |= file.heap;
     if file.heap {
         let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -859,7 +863,6 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
-        heap_structures: file.heap,
     };
     for p in &native.layout {
         match p.root {

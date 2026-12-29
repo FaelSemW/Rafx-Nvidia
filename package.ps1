@@ -6,7 +6,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $stage = Join-Path $PSScriptRoot ("target\bundle-nvidia-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item "target\release\rafx.exe" $stage
-Copy-Item "sdk\D3D12" $stage -Recurse
+Copy-Item "target\shader-replace", "sdk\D3D12" $stage -Recurse
 Copy-Item "sdk\sdl\SDL3.dll" $stage
 foreach ($dll in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
     $from = Join-Path $env:SystemRoot "System32\$dll"

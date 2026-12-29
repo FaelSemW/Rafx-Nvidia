@@ -10,7 +10,7 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -78,71 +78,20 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
-const UNCAPPED_SENTINEL: u64 = u64::MAX;
-
-fn parse_env_fps(raw: &str) -> Option<u32> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("title")
-        || trimmed.eq_ignore_ascii_case("default")
-    {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("unlimited") || trimmed.eq_ignore_ascii_case("uncapped") {
-        return Some(0);
-    }
-    trimmed
-        .parse::<u32>()
-        .ok()
-        .filter(|&fps| fps > 0)
-        .map(|fps| fps.clamp(1, 1000))
-}
-
-fn env_fps_override() -> Option<u32> {
-    static ENV_FPS: OnceLock<Option<u32>> = OnceLock::new();
-    *ENV_FPS.get_or_init(|| {
-        for var in ["RAFX_FPS", "RAFX_FRAME_RATE"] {
-            if let Ok(val) = std::env::var(var)
-                && !val.trim().is_empty()
-            {
-                return parse_env_fps(&val);
-            }
-        }
-        None
-    })
-}
-
-fn fps_to_interval(fps: u32) -> Duration {
-    if fps == 0 {
-        Duration::ZERO
-    } else {
-        let clamped = fps.clamp(1, 1000);
-        Duration::from_micros((1_000_000u64 + u64::from(clamped) / 2) / u64::from(clamped))
-    }
-}
-
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
 /// emitted during the same settings commit (#219).
 pub fn apply_live_fps(fps: Option<u32>) {
-    let Some(fps) = fps else {
+    let Some(fps) = fps.filter(|&f| f > 0) else {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
         LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
-        if let Some(env_fps) = env_fps_override() {
-            set_clock_interval(fps_to_interval(env_fps));
-        }
         return;
     };
-    let interval = fps_to_interval(fps);
-    let stored = if interval.is_zero() {
-        UNCAPPED_SENTINEL
-    } else {
-        interval.as_micros() as u64
-    };
+    let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
     let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
-    LIVE_OVERRIDE_US.store(stored, Ordering::Relaxed);
+    LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
     LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
+    let interval = Duration::from_micros(us);
     tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
     set_clock_interval(interval);
 }
@@ -164,17 +113,10 @@ fn set_clock_interval(interval: Duration) {
 fn effective_interval_us(asked_us: u32) -> Duration {
     let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
     if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
-        return if override_us == UNCAPPED_SENTINEL {
-            Duration::ZERO
-        } else {
-            Duration::from_micros(override_us)
-        };
+        return Duration::from_micros(override_us);
     }
     if override_us != 0 {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
-    }
-    if let Some(fps) = env_fps_override() {
-        return fps_to_interval(fps);
     }
     match asked_us {
         0 => SIXTIETH,
@@ -238,13 +180,9 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: env_fps_override().map_or(SIXTIETH, fps_to_interval),
+        interval: SIXTIETH,
         first: 0,
     });
-    if c.interval.is_zero() {
-        let tick = last(kind).load(Ordering::Relaxed) + 1;
-        return (tick, Duration::ZERO);
-    }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =
@@ -390,10 +328,6 @@ mod tests {
         // Live 60 -> 30 change: stale 16.667ms is overridden to 33.333ms.
         apply_live_fps(Some(30));
         assert_eq!(effective_interval_us(16_667), Duration::from_micros(33_333));
-        apply_live_fps(Some(120));
-        assert_eq!(effective_interval_us(33_333), Duration::from_micros(8_333));
-        apply_live_fps(Some(0));
-        assert_eq!(effective_interval_us(16_667), Duration::ZERO);
         // Once the commit window passes, the title's own SetFrameIntervalX takes effect normally.
         FRAME.store(105, Ordering::Relaxed);
         assert_eq!(effective_interval_us(25_000), Duration::from_micros(25_000));

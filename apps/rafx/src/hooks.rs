@@ -1565,7 +1565,7 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
     let answered = if picked == 6 && caps & 0x40 != 0 && rafx_hle::dlss::answers() {
         7
-    } else if picked == 7 && !rafx_hle::dlss::answers() && !rafx_hle::fsr::ready() {
+    } else if picked == 7 && !rafx_hle::dlss::answers() {
         6
     } else {
         picked
@@ -1677,19 +1677,6 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
     original(fsr, width, height, out_width, out_height);
-    if !rafx_hle::dlss::answers() {
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            // SAFETY: just written by `original`.
-            let (rw, rh) = unsafe { (*width, *height) };
-            tracing::info!(
-                render = format_args!("{rw}x{rh}"),
-                output = format_args!("{out_width}x{out_height}"),
-                "upscaler: the title's own FidelityFX path (Series S): kept native render size"
-            );
-        }
-        return unsafe { *height };
-    }
     let (w, h) = rafx_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {

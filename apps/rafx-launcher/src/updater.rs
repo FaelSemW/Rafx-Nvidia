@@ -277,7 +277,11 @@ fn evaluate_releases_json(json: &str, current_ver: &str) -> Result<CheckOutcome,
             return Err("Checksums URL points outside GitHub HTTPS hosts.".to_owned());
         }
     }
-    let version = format!("{}.{}.{}", ver.major, ver.minor, ver.patch);
+    let version = if ver.pre.is_empty() {
+        format!("{}.{}.{}", ver.major, ver.minor, ver.patch)
+    } else {
+        format!("{}.{}.{}-{}", ver.major, ver.minor, ver.patch, ver.pre)
+    };
     let html_url = if rel.html_url.is_empty() {
         format!("{RELEASES_PAGE}/tag/{}", rel.tag_name)
     } else {
@@ -663,5 +667,35 @@ mod tests {
         assert!(!allowed_release_url("http://github.com/foo/bar"));
         assert!(!allowed_release_url("https://evil.example.com/payload.exe"));
         assert!(!allowed_release_url("https://user@github.com/foo"));
+    }
+
+    #[test]
+    fn prerelease_tag_avoids_self_update_loop() {
+        let json = r#"[
+          {
+            "tag_name": "v1.2.7-b",
+            "draft": false,
+            "prerelease": false,
+            "name": "RAFx NVIDIA v1.2.7b Patch",
+            "body": "Hotfix rollback",
+            "html_url": "https://github.com/FaelSemW/Rafx-Nvidia/releases/tag/v1.2.7-b",
+            "published_at": "2026-12-29T06:30:00Z",
+            "assets": [
+              {
+                "name": "RAFx-NVIDIA-RT-Mesh-Experimental.exe",
+                "browser_download_url": "https://github.com/FaelSemW/Rafx-Nvidia/releases/download/v1.2.7-b/RAFx-NVIDIA-RT-Mesh-Experimental.exe",
+                "size": 65000000
+              }
+            ]
+          }
+        ]"#;
+        assert!(matches!(
+            evaluate_releases_json(json, "1.2.7-b").unwrap(),
+            CheckOutcome::UpToDate { latest_version, .. } if latest_version == "1.2.7-b"
+        ));
+        assert!(matches!(
+            evaluate_releases_json(json, "1.2.6").unwrap(),
+            CheckOutcome::Available(info) if info.version == "1.2.7-b"
+        ));
     }
 }

@@ -165,6 +165,18 @@ pub fn show(app: &mut RafxApp, ui: &mut egui::Ui) {
                             Err(e) => app.notify(e, true),
                         }
                     }
+                    if theme::pill(ui, "RT 8 GB", false).clicked() {
+                        match app.settings_ini.apply_preset_rt_optimized() {
+                            Ok(()) => {
+                                app.sync_ini_to_launcher();
+                                app.notify(
+                                    tr(lang, "Preset RT 8 GB aplicado.", "RT 8 GB preset applied."),
+                                    false,
+                                );
+                            }
+                            Err(e) => app.notify(e, true),
+                        }
+                    }
                     if theme::pill(ui, "Balanced", false).clicked() {
                         match app.settings_ini.apply_preset_balanced() {
                             Ok(()) => {

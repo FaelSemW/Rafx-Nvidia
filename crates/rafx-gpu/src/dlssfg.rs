@@ -552,9 +552,6 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 // Since the last report.
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// Cumulative generated / dropped generated frames across the run (for G5 release telemetry).
-static GENERATED_TOTAL: AtomicU64 = AtomicU64::new(0);
-static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
@@ -1106,20 +1103,15 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present(matches!(shown, Shown::Generated(_)));
+            self.present();
         }
     }
 
-    fn present(&self, is_generated: bool) {
+    fn present(&self) {
         let _zone = rafx_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        let res = unsafe { self.swap_chain.Present(sync_interval, flags) };
-        if is_generated {
-            crate::host::presented_generated(res);
-        } else {
-            crate::host::presented(res);
-        }
+        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1131,7 +1123,6 @@ impl Presenting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
-                    DROPPED_TOTAL.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
@@ -1567,7 +1558,6 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    GENERATED_TOTAL.fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -1842,7 +1832,6 @@ fn streamline_frame(
         // Both the HUD and the log count only frames acknowledged by Streamline.
         let extra = u64::from(presented.saturating_sub(1));
         GENERATED[Generator::Dlss.index()].fetch_add(extra, Relaxed);
-        GENERATED_TOTAL.fetch_add(extra, Relaxed);
         crate::overlay::perf::presented_more(extra);
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
@@ -1947,7 +1936,6 @@ pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    DROPPED_TOTAL.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anew = true;
     p.earlier = None;
@@ -1978,25 +1966,6 @@ fn pacer() {
                 }
             }
         };
-    }
-}
-
-/// Emits G5 frame-generation integrity counters at `INFO` in all build profiles.
-pub(crate) fn g5_report() {
-    let fg_active = running().is_some()
-        || generated_each() > 0
-        || crate::xefg::is_generating();
-    let raw = crate::host::raw_presented_frames();
-    if !fg_active {
-        tracing::info!(
-            "fg_enabled=false raw_presented_frames={raw} generated_frames=0 dropped_generated_frames=0"
-        );
-    } else {
-        let generated = GENERATED_TOTAL.load(Relaxed) + crate::xefg::generated_total();
-        let dropped = DROPPED_TOTAL.load(Relaxed);
-        tracing::info!(
-            "fg_enabled=true raw_presented_frames={raw} generated_frames={generated} dropped_generated_frames={dropped}"
-        );
     }
 }
 

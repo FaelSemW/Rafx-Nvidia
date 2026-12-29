@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Native Xbox Series X|S compatibility layer for Windows PCs (NVIDIA / Direct3D 12 Edition)</strong><br>
-  Unified GUI Launcher · Full Hardware Ray Tracing &amp; Mesh Shaders · Zero Replacement Shaders · Unlocked Frame Rate
+  Unified GUI Launcher · Hardware Ray Tracing &amp; Mesh Shaders · Native RDNA2-to-DXIL + Bundled Shader Fixes
 </p>
 
 <p align="center">
@@ -42,8 +42,7 @@ Developing, debugging, and optimizing an Xbox Series compatibility layer takes s
 
 ```
 Your own legal game dump (external folder)
-   └─► rafx-loader ──► Maps game PE natively on x86-64 + applies safe runtime hooks
-          │            (live frame rate / SimRate unlock, thread & memory fixes)
+   └─► rafx-loader ──► Maps game PE natively on x86-64 + TLS & runtime setup
           ▼
        rafx-hle    ──► Implements Xbox Series OS / XDK / WinRT / XStore / GameInput APIs
           │            (Xbox 54+1 offline achievements, DualSense & M&K bindings, live F10 sync)
@@ -52,14 +51,14 @@ Your own legal game dump (external folder)
           │            (Hardware DXR 1.1+ Ray Tracing, Mesh Shaders, DLSS / FSR / XeSS)
           ▼
        rafx-shader ──► Translates RDNA2 console shader binaries directly to PC DXIL
-                       (Cached content-addressed in %LOCALAPPDATA%\RafxNvidiaBenchmark\cache)
+                       (+ compiled shaders/replace overrides, cached in %LOCALAPPDATA%\RafxNvidiaBenchmark\cache)
 ```
 
 ### Key Technical Highlights
-- **Zero Replacement Shaders (`shader-replace` removed):** All rendering, compute, ray tracing, and post-processing run through the native RDNA2-to-DXIL translator with full workload integrity.
-- **Honest Frame &amp; Integrity Architecture (G1–G5):** Unbounded pipeline waits without draw skipping, full RT BLAS/TLAS construction on DXR 1.1+ hardware without artificial triangle/instance drops, full `DispatchMesh` and `ExecuteIndirect` arguments, and pure observed frame accounting.
-- **Unlocked Frame Rate + Safe Simulation Scaling:** Supports `30`, `40`, `60`, `75`, `90`, `120`, `144`, `240`, and `Uncapped` FPS with BLAKE3-verified title `Rate` and `SimRate` scaling so physics/world speed stay consistent above 60 FPS.
-- **Multi-Vendor Upscaling + Clean Series S Path:** Defaults cleanly to the title's own path (`OWN` / AMD FidelityFX) when no external override is chosen—fixing blurry/broken Series S internal rendering—while supporting **NVIDIA DLSS / DLAA / Reflex / DLSS Frame Generation**, **AMD FidelityFX FSR**, and **Intel XeSS 3.0.2 (SR + FG)**. Official vendor SDK DLLs are fetched on demand into user data folders outside the repo.
+- **Native RDNA2-to-DXIL + Verified Shader Overrides:** Translates console shaders directly to DXIL and pairs them with compiled `shader-replace` DXIL modules (`shaders/replace/`) bundled inside the release launcher for stable compute & RT execution.
+- **DXR 1.1+ Ray Tracing & Descriptor Safety:** Keeps BLAS/TLAS construction in flight (`BuildFlight` / `DropUnbuilt`), enforces low CPU descriptor contention, and supports Hardware RT toggles plus BVH Fast Trace & RT 8 GB presets.
+- **Flexible Frame-Rate Caps:** Supports `Default`, `30`, `40`, and `60` FPS targets directly synced with the title's display configuration.
+- **Multi-Vendor Upscaling & Sharpening:** Supports **NVIDIA DLSS / DLAA / Reflex / DLSS Frame Generation**, **AMD FidelityFX FSR (with RCAS/CAS)**, and **Intel XeSS 3.0.2 (SR + FG)**, or the title's own upscaler (`Default`/`Off`). Official vendor SDK DLLs are fetched on demand into user data folders outside the repo.
 
 ---
 
@@ -88,7 +87,7 @@ By default, the Windows NVIDIA driver caps per-application shader heaps at **512
 ## Requirements
 
 - **OS:** Windows 10 or Windows 11 (x64).
-- **CPU:** x86-64 processor with **AVX2** support (`x86-64-v3`), 32 GB RAM recommended (or more for heavy open-world streaming).
+- **CPU:** x86-64 processor, 32 GB RAM recommended (or more for heavy open-world streaming).
 - **GPU:** Direct3D 12 GPU with **Shader Model 6.6**, **Mesh Shaders**, and **DXR 1.1+ Hardware Ray Tracing** (built for NVIDIA GeForce RTX 20/30/40/50 series with an up-to-date driver; RTX 40/50 for DLSS Frame Generation with Hardware-Accelerated GPU Scheduling enabled).
 - **Storage:** SSD recommended for streaming assets and shader cache.
 - **Game Files:** Your own legal Xbox Series dump folder containing `game_scarlett_master.exe`, kept **outside** the repository.
@@ -177,7 +176,7 @@ CLI direct usage (for automation / advanced users):
 |---|---|
 | `apps/rafx` | CLI front end (`run`, `precompile`, `nv-profile`, `translate`, `inspect`, `census`) |
 | `apps/rafx-launcher` | Unified Win32/egui Kuromi-themed GUI launcher, auto-updater, SDK fetcher, save/achievement manager |
-| `crates/rafx-loader` | PE preparation, native mapping, TLS/thread handling, and safe frame-rate/title hooks |
+| `crates/rafx-loader` | PE preparation, native mapping, TLS and runtime setup |
 | `crates/rafx-hle` | Console OS API emulation, live `F10` menu/settings catalog, input, and offline achievements |
 | `crates/rafx-gpu` | Direct3D 12.X → D3D12 runtime, DXR 1.1+ BVH/RT pipeline, DLSS/FSR/XeSS integration, `F9`/`F10` overlay |
 | `crates/rafx-shader` | RDNA2 / GFX10 shader decoder, CFG/SSA optimizer, and PC DXIL emitter |
@@ -186,5 +185,3 @@ CLI direct usage (for automation / advanced users):
 | `crates/rafx-ultrawide` | Aspect-ratio & ultrawide viewport patches |
 | `xtask` | Asset policy enforcement (`xtask/src/policy.rs`) and Git hook helpers |
 | `docs` | Architecture notes, memory audits, troubleshooting, and [Asset Policy](docs/asset-policy.md) |
-
-

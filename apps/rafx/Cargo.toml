@@ -29,7 +29,6 @@ walkdir.workspace = true
 rafx-tracy.workspace = true
 rafx-ultrawide.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_Environment", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

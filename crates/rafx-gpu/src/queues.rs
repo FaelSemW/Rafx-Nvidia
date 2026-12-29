@@ -488,18 +488,3 @@ pub(crate) fn line(frames: f64) {
         u[COMPUTE][2],
     );
 }
-
-/// Emits G3 queue wait-integrity counters at `INFO` in all build profiles.
-pub(crate) fn g3_report(frames: f64) {
-    let (waits_passed_unmet, forced_submissions, presents_waited_unmet) = crate::queue::g3_totals();
-    let (fence_unmet, value_unmet) = crate::queue::take_present_unmet();
-    let denom = frames.max(1.0);
-    let fence = fence_unmet as f64 / denom;
-    let value = value_unmet as f64 / denom;
-    tracing::info!(
-        "waits_passed_unmet={waits_passed_unmet} forced_submissions={forced_submissions} presents_waited_unmet={presents_waited_unmet}"
-    );
-    tracing::info!(
-        "queues: waits a present passed unmet per frame: fence {fence:.2}, memory value {value:.2}"
-    );
-}

@@ -2969,7 +2969,6 @@ dependencies = [
  "rafx-ultrawide",
  "tracing",
  "walkdir",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3049,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "rafx-launcher"
-version = "1.2.7"
+version = "1.2.7-b"
 dependencies = [
  "eframe",
  "image",

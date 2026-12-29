@@ -214,97 +214,6 @@ fn end_other_threads(keep: &[u32]) {
     }
 }
 
-/// Thread IDs of all threads in this process except the calling thread.
-fn other_threads() -> Option<Vec<u32>> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-    // SAFETY: plain process/thread ID queries and a sized Toolhelp snapshot.
-    unsafe {
-        let (process, me) = (GetCurrentProcessId(), GetCurrentThreadId());
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut entry = THREADENTRY32 {
-            dwSize: size_of::<THREADENTRY32>() as u32,
-            ..std::mem::zeroed()
-        };
-        let mut ids = Vec::new();
-        let mut more = Thread32First(snapshot, &mut entry) != 0;
-        while more {
-            if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
-                ids.push(entry.th32ThreadID);
-            }
-            more = Thread32Next(snapshot, &mut entry) != 0;
-        }
-        CloseHandle(snapshot);
-        Some(ids)
-    }
-}
-
-/// Calls `f` with the TEB address of each running thread while suspending it.
-/// `f` must not allocate or take locks because a suspended thread may hold them.
-/// Adapted from `lewisdoesstuff/qfv` (`crates/victory-loader/src/threads.rs`, GPL-3.0-or-later).
-pub(crate) fn each_environment(f: impl Fn(usize)) -> Result<(), &'static str> {
-    use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadBasicInformation};
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, SuspendThread, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
-    };
-    #[repr(C)]
-    #[derive(Default)]
-    struct Basic {
-        exit_status: usize,
-        environment: usize,
-        process: usize,
-        thread: usize,
-        affinity: usize,
-        priorities: [i32; 2],
-    }
-    let own: usize;
-    // SAFETY: `gs:[0x30]` holds this thread's TEB pointer.
-    unsafe {
-        std::arch::asm!("mov {}, gs:[0x30]", out(reg) own,
-            options(nostack, readonly, preserves_flags));
-    }
-    f(own);
-    let mut done = std::collections::HashSet::new();
-    loop {
-        let others = other_threads().ok_or("Windows gave no list of threads")?;
-        let new: Vec<u32> = others.into_iter().filter(|id| done.insert(*id)).collect();
-        if new.is_empty() {
-            return Ok(());
-        }
-        for id in new {
-            // SAFETY: suspends each live thread briefly to populate its TEB slots.
-            unsafe {
-                let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME, 0, id);
-                if thread.is_null() {
-                    continue;
-                }
-                if SuspendThread(thread) != u32::MAX {
-                    let mut basic = Basic::default();
-                    let status = NtQueryInformationThread(
-                        thread,
-                        ThreadBasicInformation,
-                        (&raw mut basic).cast(),
-                        size_of::<Basic>() as u32,
-                        std::ptr::null_mut(),
-                    );
-                    if status == 0 && basic.environment != 0 {
-                        f(basic.environment);
-                    }
-                    ResumeThread(thread);
-                }
-                CloseHandle(thread);
-            }
-        }
-    }
-}
-
 pub(crate) fn unmapped(base: usize) {
     images().retain(|m| m.image.base() != base);
 }
@@ -331,9 +240,6 @@ static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_
 unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return;
-    }
-    if reason == DLL_THREAD_ATTACH {
-        crate::tls::inline::this_thread();
     }
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process

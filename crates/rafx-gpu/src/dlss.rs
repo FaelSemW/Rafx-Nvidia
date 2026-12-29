@@ -130,12 +130,12 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is [`OWN`] (the
-/// title's own upscaler); an explicit choice (`DLSS`, `FSR`, or `XeSS`)
-/// falls back to the title's own if not ready ([`status`] says why).
+/// The upscaler asked for, as it can answer: the default is DLSS where it
+/// is ready, else FSR where it is, else the title's own; one asked that is
+/// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => OWN,
+        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
     }
@@ -1028,7 +1028,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         return FFX_UNKNOWN_DESCTYPE;
     }
     let upscaler = match upscaler_of(taken()) {
-        OWN => FSR,
+        OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
     let (fsr, xess, code) = match upscaler {

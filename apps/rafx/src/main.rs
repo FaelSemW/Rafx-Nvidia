@@ -36,103 +36,6 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: rafx_gpu::Counting<mimalloc::MiMalloc> = rafx_gpu::Counting(mimalloc::MiMalloc);
 
-/// Sets `MIMALLOC_ALLOW_LARGE_OS_PAGES=1` before mimalloc's own TLS/CRT init so host
-/// allocations use 2 MiB OS large pages when `SeLockMemoryPrivilege` is granted
-/// (`RAFX_LARGE_PAGES`, on by default; `=0` off). Adapted from `lewisdoesstuff/qfv`
-/// (`crates/victory-gpu/src/heap.rs`, GPL-3.0-or-later).
-#[cfg(all(windows, not(test)))]
-mod large_pages_early {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-
-    /// 0: callback did not run, 1: set variable, 2: disabled by RAFX_LARGE_PAGES=0,
-    /// 3: MIMALLOC_ALLOW_LARGE_OS_PAGES already set by caller.
-    pub(super) static DID: AtomicU8 = AtomicU8::new(0);
-
-    const fn wide<const N: usize>(s: &str) -> [u16; N] {
-        let bytes = s.as_bytes();
-        let mut out = [0u16; N];
-        let mut i = 0;
-        while i < bytes.len() {
-            out[i] = bytes[i] as u16;
-            i += 1;
-        }
-        out
-    }
-
-    unsafe fn env_var(name: &[u16], buf: &mut [u16]) -> Option<usize> {
-        use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
-        let n = unsafe { GetEnvironmentVariableW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-        if n == 0 { None } else { Some(n as usize) }
-    }
-
-    unsafe extern "system" fn at_start(_: *mut c_void, reason: u32, _: *mut c_void) {
-        use windows_sys::Win32::System::Environment::SetEnvironmentVariableW;
-        const DLL_PROCESS_ATTACH: u32 = 1;
-        if reason != DLL_PROCESS_ATTACH {
-            return;
-        }
-        const SWITCH: [u16; 17] = wide::<17>("RAFX_LARGE_PAGES");
-        const MIMALLOC: [u16; 30] = wide::<30>("MIMALLOC_ALLOW_LARGE_OS_PAGES");
-        const ONE: [u16; 2] = wide::<2>("1");
-        let mut buf = [0u16; 8];
-        if unsafe { env_var(&SWITCH, &mut buf) } == Some(1) && buf[0] == u16::from(b'0') {
-            DID.store(2, Relaxed);
-            return;
-        }
-        if unsafe { env_var(&MIMALLOC, &mut buf) }.is_some() {
-            DID.store(3, Relaxed);
-            return;
-        }
-        unsafe { SetEnvironmentVariableW(MIMALLOC.as_ptr(), ONE.as_ptr()) };
-        DID.store(1, Relaxed);
-    }
-
-    #[used]
-    #[unsafe(link_section = ".CRT$XLA1")]
-    static AT_START: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = at_start;
-}
-
-#[cfg(windows)]
-fn log_large_pages_line() {
-    use windows_sys::Win32::System::Memory::GetLargePageMinimum;
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    #[cfg(not(test))]
-    let did = large_pages_early::DID.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(test)]
-    let did = 0u8;
-    let asked = std::env::var_os("MIMALLOC_ALLOW_LARGE_OS_PAGES").is_some_and(|v| v != "0");
-    let block = vec![1u8; 8 << 20];
-    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
-    info.VirtualAddress = block.as_ptr().cast_mut().cast();
-    let queried = unsafe {
-        K32QueryWorkingSetEx(
-            GetCurrentProcess(),
-            std::ptr::from_mut(&mut info).cast(),
-            size_of::<PSAPI_WORKING_SET_EX_INFORMATION>() as u32,
-        )
-    } != 0;
-    let landed = queried && (unsafe { info.VirtualAttributes.Flags } & (1 << 23)) != 0;
-    let min_kb = unsafe { GetLargePageMinimum() } >> 10;
-    tracing::info!(
-        "large OS pages (RAFX_LARGE_PAGES, on by default; =0 off): {}; MIMALLOC_ALLOW_LARGE_OS_PAGES {}; fresh 8 MiB block {} in large pages (host minimum {} KiB)",
-        match did {
-            1 => "on, set at start",
-            2 => "off by switch",
-            3 => "variable pre-set",
-            _ => "callback skipped",
-        },
-        if asked { "on" } else { "off" },
-        if landed { "landed" } else { "did not land" },
-        min_kb,
-    );
-    drop(block);
-}
-
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
 /// `RAFX-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
@@ -282,8 +185,6 @@ fn main() -> Result<()> {
     rafx_core::logging::init();
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "rafx build");
-    #[cfg(windows)]
-    log_large_pages_line();
     rafx_tracy::thread_name("rafx-main");
     rafx_tracy::wait_for_profiler();
     let cli = Cli::parse();

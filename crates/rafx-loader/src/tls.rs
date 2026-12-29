@@ -54,11 +54,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if index == 0 {
         return Ok(0);
     }
-    let inline = inline::prepare(index);
-    let thunks = match inline {
-        Some(_) => 0,
-        None => thunks(near(base, info.size_of_image as usize)?, index)?,
-    };
+    let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
     let mut patched = 0;
     for section in info
         .sections
@@ -77,10 +73,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += match inline {
-            Some(load) => patch_with(code, |_, rex, modrm| load.code(rex, modrm)),
-            None => patch_with(code, |i, rex, modrm| call_thunk(start + i, thunks, rex, modrm)),
-        };
+        patched += patch(code, start, thunks);
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
@@ -89,26 +82,19 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    tracing::info!(
-        index,
-        patched,
-        inline = inline.is_some(),
-        "static TLS redirected"
-    );
+    tracing::debug!(index, patched, "static TLS: redirected");
     Ok(patched)
 }
 
-fn register(rex: u8, modrm: u8) -> usize {
-    usize::from((modrm >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 }
-}
-
-/// Rewrites each `mov r64, gs:[0x58]` in `code` using `with(offset, rex, modrm)`.
-fn patch_with(code: &mut [u8], with: impl Fn(usize, u8, u8) -> [u8; LOAD_LEN]) -> usize {
+/// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
+/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
+fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
         let c = &code[i..i + LOAD_LEN];
         let rex = c[1];
+        let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
         // shortcut: a byte match, not a decode. In the title all
         // 53,246 hits are instruction starts and none is missed (checked
         // against a full disassembly); decode .text if a title shows one.
@@ -117,10 +103,12 @@ fn patch_with(code: &mut [u8], with: impl Fn(usize, u8, u8) -> [u8; LOAD_LEN]) -
             && c[2] == 0x8B
             && c[3] & 0xC7 == 0x04
             && c[4..] == [0x25, 0x58, 0, 0, 0]
-            && register(rex, c[3]) != 4
+            && reg != 4
         {
-            let new = with(i, rex, c[3]);
-            code[i..i + LOAD_LEN].copy_from_slice(&new);
+            let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
+            code[i] = 0xE8;
+            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+            code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
             count += 1;
             i += LOAD_LEN;
         } else {
@@ -128,123 +116,6 @@ fn patch_with(code: &mut [u8], with: impl Fn(usize, u8, u8) -> [u8; LOAD_LEN]) -
         }
     }
     count
-}
-
-/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `at`.
-fn call_thunk(at: usize, thunks: usize, rex: u8, modrm: u8) -> [u8; LOAD_LEN] {
-    let rel = (thunks + register(rex, modrm) * THUNK_SIZE) as i64 - (at + 5) as i64;
-    let mut c = [0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x40, 0x00];
-    c[1..5].copy_from_slice(&(rel as i32).to_le_bytes());
-    c
-}
-
-/// Inline static TLS via two `TlsAlloc` TEB slots (`RAFX_HOOK_TLS_INLINE`, on by
-/// default; `=0` keeps thunks). Each rewritten `mov r64, gs:[0x58]` reads TEB slot A,
-/// which points to TEB slot B holding this thread's title static TLS block: zero call,
-/// zero stack, flags untouched. Adapted from `lewisdoesstuff/qfv` (`crates/victory-loader/src/tls.rs`,
-/// GPL-3.0-or-later).
-pub(crate) mod inline {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-    use windows_sys::Win32::System::Threading::{TlsAlloc, TlsFree};
-
-    use super::LOAD_LEN;
-
-    const TEB_TLS_ARRAY: usize = 0x58;
-    const TEB_SLOTS: usize = 0x1480;
-    const TEB_SLOTS_LEN: u32 = 64;
-
-    static ARMED: AtomicBool = AtomicBool::new(false);
-    static ARRAY_SLOT: AtomicU32 = AtomicU32::new(0);
-    static BLOCK_SLOT: AtomicU32 = AtomicU32::new(0);
-    static INDEX: AtomicU32 = AtomicU32::new(0);
-
-    #[derive(Clone, Copy)]
-    pub(super) struct Load {
-        at: u32,
-    }
-
-    impl Load {
-        pub(super) fn code(self, rex: u8, modrm: u8) -> [u8; LOAD_LEN] {
-            let mut c = [0x65, rex, 0x8B, modrm, 0x25, 0, 0, 0, 0];
-            c[5..].copy_from_slice(&self.at.to_le_bytes());
-            c
-        }
-    }
-
-    pub(super) fn prepare(index: u32) -> Option<Load> {
-        if !crate::title_hooks::parity_asked("RAFX_HOOK_TLS_INLINE") {
-            return None;
-        }
-        match arm(index) {
-            Ok(load) => Some(load),
-            Err(why) => {
-                tracing::warn!("title hook tls-inline: {why}; using TLS thunks");
-                None
-            }
-        }
-    }
-
-    pub(super) fn arm(index: u32) -> Result<Load, &'static str> {
-        // SAFETY: allocates two TEB TLS slots owned for the process lifetime.
-        let (a, b) = unsafe { (TlsAlloc(), TlsAlloc()) };
-        if a.max(b) >= TEB_SLOTS_LEN {
-            for slot in [a, b] {
-                if slot != windows_sys::Win32::System::Threading::TLS_OUT_OF_INDEXES {
-                    // SAFETY: allocated above.
-                    unsafe { TlsFree(slot) };
-                }
-            }
-            return Err("no free slot in thread environment block");
-        }
-        ARRAY_SLOT.store(a, Ordering::Relaxed);
-        BLOCK_SLOT.store(b, Ordering::Relaxed);
-        INDEX.store(index, Ordering::Relaxed);
-        ARMED.store(true, Ordering::SeqCst);
-        crate::threads::each_environment(|teb| {
-            // SAFETY: live thread TEB suspended cleanly by `each_environment`.
-            unsafe { fill(teb) }
-        })?;
-        Ok(Load {
-            at: TEB_SLOTS as u32 + 8 * a,
-        })
-    }
-
-    pub(crate) fn this_thread() {
-        if ARMED.load(Ordering::SeqCst) {
-            let teb: usize;
-            // SAFETY: `gs:[0x30]` holds the current thread's TEB address.
-            unsafe {
-                std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb,
-                    options(nostack, readonly, preserves_flags));
-                fill(teb);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn slot_a() -> usize {
-        // SAFETY: slot allocated by `arm`.
-        unsafe {
-            windows_sys::Win32::System::Threading::TlsGetValue(ARRAY_SLOT.load(Ordering::Relaxed))
-                as usize
-        }
-    }
-
-    unsafe fn fill(teb: usize) {
-        let [a, b, index] =
-            [&ARRAY_SLOT, &BLOCK_SLOT, &INDEX].map(|v| v.load(Ordering::Relaxed) as usize);
-        // SAFETY: live TEB and allocated TLS array entry.
-        unsafe {
-            let array = *((teb + TEB_TLS_ARRAY) as *const *const usize);
-            if array.is_null() {
-                return;
-            }
-            let slot = |n: usize| (teb + TEB_SLOTS + 8 * n) as *mut usize;
-            slot(b).write_volatile(*array.add(index));
-            slot(a).write_volatile(slot(b) as usize);
-        }
-    }
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
@@ -317,78 +188,4 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
         }
     }
     bail!("no free page near the image")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tls_array() -> usize {
-        let array: usize;
-        // SAFETY: reads TEB.ThreadLocalStoragePointer.
-        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array) };
-        array
-    }
-
-    fn returned_by_each_load(
-        page: *mut u8,
-        with: impl Fn(usize, u8, u8) -> ([u8; LOAD_LEN], usize),
-    ) {
-        let cases: [(&[u8], u8, u8, &[u8]); 3] = [
-            (&[], 0x48, 0x04, &[0xC3]),
-            (&[], 0x4C, 0x04, &[0x4C, 0x89, 0xC0, 0xC3]),
-            (&[0x41, 0x54], 0x4C, 0x24, &[0x4C, 0x89, 0xE0, 0x41, 0x5C, 0xC3]),
-        ];
-        for (before, rex, modrm, after) in cases {
-            let mut code = before.to_vec();
-            code.extend([0x65, rex, 0x8B, modrm, 0x25, 0x58, 0, 0, 0]);
-            code.extend(after);
-            let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
-            bytes.copy_from_slice(&code);
-            let given = std::cell::Cell::new(0);
-            let patched = patch_with(bytes, |i, rex, modrm| {
-                let (code, gives) = with(i, rex, modrm);
-                given.set(gives);
-                code
-            });
-            assert_eq!(patched, 1);
-            let mut old = 0;
-            unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
-            let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page) };
-            assert_eq!(f(), given.get(), "REX {rex:#x} ModRM {modrm:#x}");
-            unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
-        }
-    }
-
-    #[test]
-    fn inline_loads_yield_an_array_of_the_titles_block() {
-        use std::sync::mpsc::channel;
-        unsafe extern "C" {
-            static _tls_index: u32;
-        }
-        let index = unsafe { _tls_index };
-        let both = move || unsafe {
-            (
-                *(inline::slot_a() as *const usize),
-                *((tls_array() + 8 * index as usize) as *const usize),
-            )
-        };
-        let (ready, is_ready) = channel::<()>();
-        let (go, wait) = channel::<()>();
-        let before = std::thread::spawn(move || {
-            ready.send(()).unwrap();
-            wait.recv().unwrap();
-            both()
-        });
-        is_ready.recv().unwrap();
-        let load = inline::arm(index).unwrap();
-        let page = near(tls_array as *const () as usize, 4096).unwrap();
-        returned_by_each_load(page, |_, rex, modrm| (load.code(rex, modrm), inline::slot_a()));
-        go.send(()).unwrap();
-        let after = std::thread::spawn(both);
-        for (entry, block) in [both(), before.join().unwrap(), after.join().unwrap()] {
-            assert_ne!(block, 0);
-            assert_eq!(entry, block);
-        }
-    }
 }

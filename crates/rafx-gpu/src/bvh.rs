@@ -237,6 +237,7 @@ pub(crate) fn in_arena(at: u64) -> bool {
 /// The title's count of failed allocations of structure memory since its start (the larger of
 /// its two qwords: `rt_scene_render_update` copies the one into the other at each update and
 /// the allocators add to one); `None` where not known for this build.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn alloc_failures() -> Option<u64> {
     let at = FAILURES.load(Ordering::Acquire) as u64;
     if at == 0 {

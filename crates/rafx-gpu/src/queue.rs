@@ -82,32 +82,6 @@ static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// ([`release`]).
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// G3 runtime wait-integrity counters (monotonic totals for waits passed unmet,
-/// forced submissions, and presents completed with unmet waits, plus per-window
-/// unmet fence/memory-value waits at present).
-static WAITS_PASSED_UNMET: AtomicU64 = AtomicU64::new(0);
-static FORCED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
-static PRESENTS_WAITED_UNMET: AtomicU64 = AtomicU64::new(0);
-static PRESENT_FENCE_UNMET: AtomicU64 = AtomicU64::new(0);
-static PRESENT_VALUE_UNMET: AtomicU64 = AtomicU64::new(0);
-
-/// Cumulative `(waits_passed_unmet, forced_submissions, presents_waited_unmet)`.
-pub(crate) fn g3_totals() -> (u64, u64, u64) {
-    (
-        WAITS_PASSED_UNMET.load(Ordering::Relaxed),
-        FORCED_SUBMISSIONS.load(Ordering::Relaxed),
-        PRESENTS_WAITED_UNMET.load(Ordering::Relaxed),
-    )
-}
-
-/// Unmet waits passed by Present since the last report: `(fence, memory_value)`.
-pub(crate) fn take_present_unmet() -> (u64, u64) {
-    (
-        PRESENT_FENCE_UNMET.swap(0, Ordering::Relaxed),
-        PRESENT_VALUE_UNMET.swap(0, Ordering::Relaxed),
-    )
-}
-
 /// Who waits to take [`RELEASING`] ([`RELEASE_WAITED`]'s places).
 #[derive(Clone, Copy)]
 pub(crate) enum Releaser {

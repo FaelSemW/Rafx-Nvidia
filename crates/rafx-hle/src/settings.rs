@@ -261,12 +261,6 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
             return Some(Some(PickValue::Custom(5.0)));
         }
     }
-    if s.key == "frame_rate"
-        && trimmed.eq_ignore_ascii_case("unlimited")
-        && let Some(i) = s.choices.iter().position(|c| c.text == "uncapped")
-    {
-        return Some(Some(PickValue::Choice(i)));
-    }
     let n = trimmed.parse::<f64>().ok().filter(|v| v.is_finite())?;
     if let Some(i) = s.choices.iter().position(|c| (c.value - n).abs() < 1e-4) {
         return Some(Some(PickValue::Choice(i)));
@@ -335,21 +329,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let text = std::env::var(var).ok()?;
     let value = match s.target {
         Target::UpscalerScale => parse_upscaler_scale(s, &text),
-        Target::Field { .. } => {
-            let trimmed = text.trim();
-            if s.key == "frame_rate"
-                && (trimmed.eq_ignore_ascii_case("unlimited")
-                    || trimmed.eq_ignore_ascii_case("uncapped"))
-            {
-                Some(0.0)
-            } else {
-                trimmed
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|r| (1..=1000).contains(r))
-                    .map(f64::from)
-            }
-        }
+        Target::Field { .. } => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|r| (1..=1000).contains(r))
+            .map(f64::from),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`rafx_gpu::dlss::wanted`).
@@ -409,7 +394,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "quadratic" => Some(1.0),
             _ => None,
         },
-        Target::RayReconstruction | Target::NeuralRendering | Target::ScreenEffect(_) => {
+        Target::RayReconstruction | Target::ScreenEffect(_) => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -499,10 +484,7 @@ fn ours(target: Target, value: Option<f64>) {
             let idx = value.map_or(1, |v| v.round() as usize);
             rafx_gpu::overlay::perf::set_alerts(rafx_gpu::overlay::perf::AlertMode::from_index(idx));
         }
-        Target::Field { .. }
-        | Target::OutputSize { .. }
-        | Target::DrawScale
-        | Target::NeuralRendering => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -529,7 +511,6 @@ fn ours_status(target: Target) -> String {
         | Target::DrawScale
         | Target::PanelScale
         | Target::PerfAlerts
-        | Target::NeuralRendering
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -865,8 +846,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::PerfAlerts
-            | Target::NeuralRendering => None,
+            | Target::PerfAlerts => None,
         }
     }
 }
@@ -906,8 +886,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::PerfAlerts
-            | Target::NeuralRendering => {}
+            | Target::PerfAlerts => {}
         }
     }
 }
@@ -1004,13 +983,8 @@ pub unsafe fn applying(block: *mut u8) {
                 if first {
                     o.title = Some(was);
                 }
-                let block_value = if o.def.key == "frame_rate" && v == 0.0 {
-                    1000.0
-                } else {
-                    v
-                };
                 // SAFETY: as above, and writable (the caller).
-                unsafe { put(block, o.def.target, block_value) };
+                unsafe { put(block, o.def.target, v) };
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -1272,13 +1246,8 @@ pub unsafe fn asking(manager: usize) {
         } else if o.def.target.in_block()
             && let Some(v) = pick_value(o.def, pick).or(o.title)
         {
-            let block_value = if o.def.key == "frame_rate" && v == 0.0 {
-                1000.0
-            } else {
-                v
-            };
             // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, block_value) };
+            unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
             if o.def.key == "frame_rate" {
                 live_frame_rate = Some(Some(v.round() as u32));

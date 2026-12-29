@@ -115,14 +115,12 @@ mod meshexact;
 mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
-mod ray_tile_rows;
 mod rect;
 mod sampler;
 #[expect(dead_code, reason = "shader.rs retains the legacy loop report writer and encoder for diagnostics compatibility")]
 mod shader;
 mod threading;
 pub mod validator;
-mod water_tile_slots;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -306,8 +304,6 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
-    /// Native lifted traversal queries read structure descriptors dynamically from the view heap.
-    pub heap_structures: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -341,31 +337,12 @@ pub struct UserData {
     pub dword: u32,
 }
 
-/// Brings a console program into the form this host translates, where one differs from the
-/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
-/// a slot a lane ([`water_tile_slots`]), and on any host the atmosphere's tile lists hold only
-/// tiles of the picture ([`ray_tile_rows`]). Returns whether the program changed.
-pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
-    match c.digest {
-        water_tile_slots::CONTAINER => {
-            lower::host_max_wave() == 32
-                && water_tile_slots::on()
-                && water_tile_slots::rewrite(native)
-        }
-        ray_tile_rows::CONTAINER => ray_tile_rows::on() && ray_tile_rows::rewrite(native),
-        _ => false,
-    }
-}
-
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = rafx_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
-    // The water light's and raymarcher's tile lists adjusted for host waves and arbitrary
-    // resolutions before anything inspects or raises the program.
-    host_form(&c, &mut native);
     // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
@@ -431,7 +408,6 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
-        heap_structures: false,
     })
 }
 
@@ -1255,7 +1231,6 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
-        heap_structures: l.heap_structures,
     };
     Ok((shader, wave_size))
 }
