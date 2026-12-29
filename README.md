@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Native Xbox Series X|S compatibility layer for Windows PCs (NVIDIA / Direct3D 12 Edition)</strong><br>
-  Unified GUI Launcher · Hardware Ray Tracing &amp; Mesh Shaders · Native RDNA2-to-DXIL + Bundled Shader Fixes
+  Unified GUI Launcher · Hardware Ray Tracing &amp; Mesh Shaders · Pure RDNA2-to-DXIL Translation
 </p>
 
 <p align="center">
@@ -51,14 +51,14 @@ Your own legal game dump (external folder)
           │            (Hardware DXR 1.1+ Ray Tracing, Mesh Shaders, DLSS / FSR / XeSS)
           ▼
        rafx-shader ──► Translates RDNA2 console shader binaries directly to PC DXIL
-                       (+ compiled shaders/replace overrides, cached in %LOCALAPPDATA%\RafxNvidiaBenchmark\cache)
+                       (cached in %LOCALAPPDATA%\RafxNvidiaBenchmark\cache)
 ```
 
 ### Key Technical Highlights
-- **Native RDNA2-to-DXIL + Verified Shader Overrides:** Translates console shaders directly to DXIL and pairs them with compiled `shader-replace` DXIL modules (`shaders/replace/`) bundled inside the release launcher for stable compute & RT execution.
-- **DXR 1.1+ Ray Tracing & Descriptor Safety:** Keeps BLAS/TLAS construction in flight (`BuildFlight` / `DropUnbuilt`), enforces low CPU descriptor contention, and supports Hardware RT toggles plus BVH Fast Trace & RT 8 GB presets.
-- **Flexible Frame-Rate Caps:** Supports `Default`, `30`, `40`, and `60` FPS targets directly synced with the title's display configuration.
-- **Multi-Vendor Upscaling & Sharpening:** Supports **NVIDIA DLSS / DLAA / Reflex / DLSS Frame Generation**, **AMD FidelityFX FSR (with RCAS/CAS)**, and **Intel XeSS 3.0.2 (SR + FG)**, or the title's own upscaler (`Default`/`Off`). Official vendor SDK DLLs are fetched on demand into user data folders outside the repo.
+- **Pure Native RDNA2-to-DXIL Translation:** Translates console RDNA2 graphics, compute, mesh, and inline `RayQuery` DXR 1.1 shaders directly to validated PC DXIL on the fly—featuring explicit buffer-address &amp; stride tracking (`ONLY_DATA`), straggler/selective-skip wave lowering, finite ray-interval guards, integer point-sampler rounding, and lock-free-safe shared descriptor-table serialization. Optional external `RAFX_SHADER_REPLACE` folders are **off by default** and refused up front if pointed at an empty directory.
+- **DXR 1.1+ Ray Tracing &amp; Synchronization Integrity:** Ensures RT synchronization initializes before descriptor heaps, adds UAV barriers after empty fallback TLAS writes, retires replaced BLAS/TLAS entries by GPU address, defers slab defragmentation swaps until GPU fence completion, and maintains accurate per-frame RT telemetry (`tlas=`, `geom=`, `active_misses=`, `remap_active_miss=`, `lru_evicted=`).
+- **Flexible Frame-Rate Caps:** Supports `Default`, `30`, `40`, `60`, and `Uncapped` (`1000.0`) FPS targets synchronized with the title's display configuration and confirmed via settings readback logs.
+- **Multi-Vendor Upscaling &amp; Opt-In Image Quality:** Preserves clean console-parity defaults out of the box, with opt-in tuning for **NVIDIA DLSS / DLAA / Reflex / DLSS Frame Generation**, **AMD FidelityFX FSR (with RCAS/CAS)**, and **Intel XeSS 3.0.2 (SR + FG)**—plus optional sharpness/clarity picks like `upscaler_mode = ultra_quality`, `upscaler_sharpener = rcas` (or `cas`), and `RAFX_SHADER_NAN_SCRUB=1`. Official vendor SDK DLLs are fetched on demand into user data folders outside the repo.
 
 ---
 
@@ -102,7 +102,7 @@ By default, the Windows NVIDIA driver caps per-application shader heaps at **512
 4. **Pick your console & upscaler profile:**
    - **`Series X default` (Recommended for > 8 GB VRAM):** Native 1440p/4K options, automatic streaming budget, full Series X preset fidelity.
    - **`Series S` (For ~8 GB VRAM GPUs):** Set a safe **Stream budget** (`1800 MB` on 8 GB cards, `2500 MB` on 10–12 GB cards) to stay inside D3D12's local VRAM budget.
-   - **Optional SDKs:** Under **Graphics Card**, download **FSR**, **DLSS**, or **XeSS 3.0.2** inside the launcher if needed (each downloads directly from official AMD/NVIDIA/Intel releases).
+   - **Optional SDKs &amp; Opt-In Image Quality:** Under **Graphics Card**, download **FSR**, **DLSS**, or **XeSS 3.0.2** inside the launcher if needed (each downloads directly from official AMD/NVIDIA/Intel releases). Defaults keep strict console parity; for crisper visuals on Series S when opting into an upscaler, set `upscaler_mode = ultra_quality` with `upscaler_sharpener = rcas` (in `settings.ini` or `F10`) and optionally set `RAFX_SHADER_NAN_SCRUB=1` to scrub non-finite pixel/UAV NaNs.
 5. **Precompile Shaders (Recommended on first launch / new build / driver update):**
    - Go to the **Shaders** tab and click **Start precompilation**. This compiles pipelines ahead of time off-screen to drastically reduce in-game stutters.
 6. **Click Play!**

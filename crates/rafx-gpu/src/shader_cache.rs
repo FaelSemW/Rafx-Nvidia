@@ -407,7 +407,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 3 encodes `HostShader::ray_queries`.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -580,6 +581,20 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, u32::from(s.heap_structures));
+    word(&mut out, u32::from(s.ray_queries.found[0]));
+    word(&mut out, u32::from(s.ray_queries.found[1]));
+    word(&mut out, u32::from(s.ray_queries.lifted[0]));
+    word(&mut out, u32::from(s.ray_queries.lifted[1]));
+    word(&mut out, u32::from(s.ray_queries.fallback));
+    match &s.ray_queries.why {
+        Some(why) => {
+            word(&mut out, 1);
+            word(&mut out, why.len() as u32);
+            out.extend_from_slice(why.as_bytes());
+        }
+        None => word(&mut out, 0),
+    }
     out
 }
 
@@ -665,6 +680,21 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let heap_structures = r.word()? != 0;
+    let found = [u16::try_from(r.word()?).ok()?, u16::try_from(r.word()?).ok()?];
+    let lifted = [u16::try_from(r.word()?).ok()?, u16::try_from(r.word()?).ok()?];
+    let fallback = r.word()? != 0;
+    let why = match r.word()? {
+        0 => None,
+        1 => Some(String::from_utf8(r.list()?).ok()?),
+        _ => return None,
+    };
+    let ray_queries = rafx_shader::emit::RayQueries {
+        found,
+        lifted,
+        fallback,
+        why,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -680,6 +710,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        heap_structures,
+        ray_queries,
     })
 }
 

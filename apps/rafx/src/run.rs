@@ -291,6 +291,31 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Title CPU hooks (`ctx_clear`, `insertq`, optional `stream_late`), `vram_budget`, and
+    // the 6 upstream crash/race fixes (adapted from `lewisdoesstuff/qfv`, GPL-3.0-or-later).
+    // Safe alongside existing `rafx` hooks (zero RVA overlap; byte-checked before patching).
+    // SAFETY: image stays mapped and no title threads run yet.
+    unsafe {
+        rafx_loader::title_hooks::install_asked(
+            image.base(),
+            image.info().size_of_image as usize,
+            &hash,
+        );
+        rafx_loader::frame_rate::apply_asked(
+            image.base(),
+            image.info().size_of_image as usize,
+        );
+    }
+    if rafx_loader::title_hooks::vram_budget::wanted() {
+        use rafx_loader::title_hooks::vram_budget::{Reading, reading};
+        rafx_gpu::cardmem::on_card_memory(|r| {
+            reading(r.map(|f| Reading {
+                demoted: f.demoted,
+                room: f.room,
+                capacity: f.capacity,
+            }));
+        });
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

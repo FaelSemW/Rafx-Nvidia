@@ -3758,6 +3758,9 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Deferred RT slab defragmentation commits (`rt::defrag_slabs`), applied
+    /// once this list's GPU copy finishes in [`read_backs`].
+    rt_defrags: Vec<crate::rt::DeferredDefrag>,
 }
 
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
@@ -3846,6 +3849,7 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            rt_defrags,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -3873,6 +3877,8 @@ impl Deferred {
         heap_constants.reuse();
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
+        *ends_at_write = false;
+        rt_defrags.clear();
         *ends_at_write = false;
     }
 }
@@ -6577,6 +6583,10 @@ fn read_backs(list: &HostList) {
     let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
+    }
+    let rt_defrags = std::mem::take(&mut list.deferred().rt_defrags);
+    if !rt_defrags.is_empty() {
+        crate::rt::commit_defrags(rt_defrags);
     }
     // The list has landed. Keep the resources until reset for list replay.
     for (buffer, command, size) in &list.deferred().mesh_samples {
@@ -12343,6 +12353,12 @@ impl HostList {
         self.deferred().readback_backs.extend(backs);
     }
 
+    /// Defers swapping a compacted RT BLAS slab in `MAP` until this list has
+    /// finished executing `CopyRaytracingAccelerationStructure` on the GPU.
+    pub(crate) fn defer_rt_defrag(&self, defrag: crate::rt::DeferredDefrag) {
+        self.deferred().rt_defrags.push(defrag);
+    }
+
     #[cfg(test)]
     pub(crate) fn land_readbacks_for_test(&self) {
         read_backs(self);
@@ -14117,7 +14133,6 @@ impl Plots {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
-    #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
@@ -14137,7 +14152,6 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
@@ -14207,10 +14221,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
+        self.copy_stats_frames += 1;
         self.plots.frame();
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
@@ -14491,10 +14502,6 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
-            let rt_unbuilt_drops = crate::rt::take_dropped_unbuilt();
-            if rt_unbuilt_drops > 0 {
-                tracing::info!(rt_unbuilt_drops, "host ray tracing: dispatches skipped due to unbuilt TLAS in interval");
-            }
             if dred_markers() && let Some(mem) = crate::cardmem::figures() {
                 tracing::info!(used_mib = mem.used >> 20, budget_mib = mem.budget >> 20,
                     system_mib = mem.system >> 20, "DRED local VRAM");
@@ -14503,9 +14510,13 @@ impl Meter {
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
+            let copy_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
+            crate::queues::g3_report(copy_frames);
+            crate::list::g4_report();
+            crate::dlssfg::g5_report();
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                crate::copystat::log(copy_frames);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {
                     report();
@@ -14517,6 +14528,10 @@ impl Meter {
                         *n as f64 / frames
                     );
                 }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                crate::rt::report(copy_frames);
             }
         }
         if self.caption.is_none() {
@@ -15028,14 +15043,14 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
-    if result.0 == 0 {
-        return;
-    }
+static RAW_PRESENTED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative raw (non-generated) swap-chain presents that succeeded.
+pub(crate) fn raw_presented_frames() -> u64 {
+    RAW_PRESENTED_FRAMES.load(Ordering::Relaxed)
+}
+
+fn log_present_error(result: windows::core::HRESULT) {
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&result.0) {
@@ -15046,6 +15061,27 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+}
+
+/// Records the result of a swap chain's Present for a frame-generation synthesized picture.
+pub(crate) fn presented_generated(result: windows::core::HRESULT) {
+    crate::overlay::perf::presented();
+    if result.0 == 0 {
+        return;
+    }
+    log_present_error(result);
+}
+
+/// The result of a swap chain's Present: one other than plain success is
+/// said once for each result, since a swap chain that shows nothing says
+/// why only there.
+pub(crate) fn presented(result: windows::core::HRESULT) {
+    crate::overlay::perf::presented();
+    if result.0 == 0 {
+        RAW_PRESENTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    log_present_error(result);
 }
 
 /// What a list notes as its last use of a texture for every use that

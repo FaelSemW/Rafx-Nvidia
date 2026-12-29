@@ -430,68 +430,6 @@ impl AsyncComputeMode {
     }
 }
 
-/// Hardware ray tracing master switch (`RAFX_RT`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RayTracingMode {
-    #[default]
-    Hardware,
-    Off,
-}
-
-impl RayTracingMode {
-    pub const ALL: [Self; 2] = [Self::Hardware, Self::Off];
-
-    pub const fn env_value(self) -> &'static str {
-        match self {
-            Self::Hardware => "hardware",
-            Self::Off => "off",
-        }
-    }
-
-    pub fn label(self, lang: Language) -> &'static str {
-        match self {
-            Self::Hardware => "Hardware (DXR)",
-            Self::Off => tr(lang, "Desligado", "Off"),
-        }
-    }
-
-    pub fn short_label(self, lang: Language) -> &'static str {
-        match self {
-            Self::Hardware => "RT Hardware",
-            Self::Off => tr(lang, "RT Off", "RT Off"),
-        }
-    }
-}
-
-/// Controls GPU-side BVH fast-trace skips (`RAFX_RT_FAST_TRACE`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RtFastTraceMode {
-    #[default]
-    Auto,
-    All,
-    Off,
-}
-
-impl RtFastTraceMode {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::All, Self::Off];
-
-    pub const fn env_value(self) -> Option<&'static str> {
-        match self {
-            Self::Auto => None,
-            Self::All => Some("all"),
-            Self::Off => Some("off"),
-        }
-    }
-
-    pub fn label(self, lang: Language) -> &'static str {
-        match self {
-            Self::Auto => "Auto (TLAS)",
-            Self::All => tr(lang, "Tudo (TLAS + Shader)", "All (TLAS + Shader)"),
-            Self::Off => tr(lang, "Desligado (Sempre Refazer)", "Off (Always Rebuild)"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccentTint {
     #[default]
@@ -622,21 +560,18 @@ pub struct Settings {
     pub game_language: GameLanguage,
     pub weather_fix: bool,
     pub async_compute: AsyncComputeMode,
-    pub lazy_pipelines: bool,
     pub kept_mips_mb: u32,
     pub dstorage_cache_gb: u32,
     pub dlss_preset: DlssPreset,
     #[serde(default, deserialize_with = "deserialize_dlss_int8")]
     pub dlss_int8: DlssInt8Mode,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub dlss_int8_fg: bool,
     pub dlss_int8_dir: Option<PathBuf>,
     pub mfg_unlocker: bool,
     pub mfg_unlocker_dll: Option<PathBuf>,
     pub xess_dir: Option<PathBuf>,
     pub gpu_dred: bool,
-    pub ray_tracing: RayTracingMode,
-    pub rt_fast_trace: RtFastTraceMode,
     #[serde(default)]
     pub config_revision: u32,
     pub ultrawide: bool,
@@ -696,19 +631,16 @@ impl Default for Settings {
             game_language: GameLanguage::default(),
             weather_fix: false,
             async_compute: AsyncComputeMode::default(),
-            lazy_pipelines: false,
             kept_mips_mb: 0,
             dstorage_cache_gb: 0,
             dlss_preset: DlssPreset::default(),
             dlss_int8: DlssInt8Mode::Off,
-            dlss_int8_fg: true,
+            dlss_int8_fg: false,
             dlss_int8_dir: None,
             mfg_unlocker: false,
             mfg_unlocker_dll: None,
             xess_dir: None,
             gpu_dred: false,
-            ray_tracing: RayTracingMode::default(),
-            rt_fast_trace: RtFastTraceMode::default(),
             config_revision: CURRENT_CONFIG_REVISION,
             ultrawide: false,
             vsync: VSyncMode::default(),
@@ -774,6 +706,12 @@ pub enum FpsCap {
     Fps30,
     Fps40,
     Fps60,
+    Fps75,
+    Fps90,
+    Fps120,
+    Fps144,
+    Fps240,
+    Uncapped,
 }
 
 impl FpsCap {
@@ -783,6 +721,12 @@ impl FpsCap {
             FpsCap::Fps30 => "30",
             FpsCap::Fps40 => "40",
             FpsCap::Fps60 => "60",
+            FpsCap::Fps75 => "75",
+            FpsCap::Fps90 => "90",
+            FpsCap::Fps120 => "120",
+            FpsCap::Fps144 => "144",
+            FpsCap::Fps240 => "240",
+            FpsCap::Uncapped => tr(lang, "Sem limite", "Uncapped"),
         }
     }
 
@@ -793,6 +737,12 @@ impl FpsCap {
             FpsCap::Fps30 => Some("30"),
             FpsCap::Fps40 => Some("40"),
             FpsCap::Fps60 => Some("60"),
+            FpsCap::Fps75 => Some("75"),
+            FpsCap::Fps90 => Some("90"),
+            FpsCap::Fps120 => Some("120"),
+            FpsCap::Fps144 => Some("144"),
+            FpsCap::Fps240 => Some("240"),
+            FpsCap::Uncapped => Some("uncapped"),
         }
     }
 }
@@ -1048,8 +998,8 @@ pub fn base_dir() -> PathBuf {
         .join("RafxNvidiaBenchmark")
 }
 
-/// Current config migration revision (1 = `gpu_dred` defaults to `false`).
-const CURRENT_CONFIG_REVISION: u32 = 1;
+/// Current config migration revision (2 = `dlss_int8_fg` defaults to `false`).
+const CURRENT_CONFIG_REVISION: u32 = 2;
 
 impl Settings {
     fn file() -> PathBuf {
@@ -1061,8 +1011,11 @@ impl Settings {
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
-        if loaded.config_revision < CURRENT_CONFIG_REVISION {
+        if loaded.config_revision < 1 {
             loaded.gpu_dred = false;
+        }
+        if loaded.config_revision < CURRENT_CONFIG_REVISION {
+            loaded.dlss_int8_fg = false;
             loaded.config_revision = CURRENT_CONFIG_REVISION;
             loaded.save();
         }

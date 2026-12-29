@@ -82,7 +82,12 @@ struct Tally {
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
     lds_meetings: [usize; 2],
-    /// Reason → programs stopped by it, and the first one.
+    /// Ray-query dispatches and indirect calls found/lifted/fallback (`emit::HostShader::ray_queries`).
+    rq_programs: usize,
+    rq_found: [usize; 2],
+    rq_lifted: [usize; 2],
+    rq_fallback: usize,
+    /// Reason -> programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
     list: bool,
@@ -151,6 +156,12 @@ impl Tally {
         self.lds_split += other.lds_split;
         self.lds_meetings[0] += other.lds_meetings[0];
         self.lds_meetings[1] += other.lds_meetings[1];
+        self.rq_programs += other.rq_programs;
+        self.rq_found[0] += other.rq_found[0];
+        self.rq_found[1] += other.rq_found[1];
+        self.rq_lifted[0] += other.rq_lifted[0];
+        self.rq_lifted[1] += other.rq_lifted[1];
+        self.rq_fallback += other.rq_fallback;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -297,6 +308,10 @@ pub fn run(
         "LDS meetings {} compute programs whose console waves are two host waves meeting around their \
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
+    );
+    println!(
+        "ray queries  {} programs with console RT tracing ({} dispatch + {} indirect found, {} + {} lifted, {} fallback)",
+        t.rq_programs, t.rq_found[0], t.rq_found[1], t.rq_lifted[0], t.rq_lifted[1], t.rq_fallback
     );
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
@@ -497,6 +512,25 @@ fn translate_program(
                             t.lds_meetings[1] += left as usize;
                             if t.list {
                                 t.lines.push(format!("{}  LDS meetings: {made} made, {left} left out", label()));
+                            }
+                        }
+                        let rq = &shader.ray_queries;
+                        if rq.found != [0, 0] || rq.fallback {
+                            t.rq_programs += 1;
+                            t.rq_found[0] += usize::from(rq.found[0]);
+                            t.rq_found[1] += usize::from(rq.found[1]);
+                            t.rq_lifted[0] += usize::from(rq.lifted[0]);
+                            t.rq_lifted[1] += usize::from(rq.lifted[1]);
+                            t.rq_fallback += usize::from(rq.fallback);
+                            if t.list {
+                                t.lines.push(format!(
+                                    "{}  ray-queries found={:?} lifted={:?} fallback={}{}",
+                                    label(),
+                                    rq.found,
+                                    rq.lifted,
+                                    rq.fallback,
+                                    rq.why.as_deref().map_or(String::new(), |w| format!(" ({w})"))
+                                ));
                             }
                         }
                         // As the layer does, our own code in place of

@@ -173,7 +173,6 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -256,6 +255,11 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Eagerly initializes [`Ready`] once both the host device and BVH hooks exist.
+pub(crate) fn ensure_ready() {
+    let _ = ready();
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
@@ -311,7 +315,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -409,6 +412,11 @@ impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
         Runs(BTreeMap::from([(0, len)]))
+    }
+
+    /// Largest free contiguous run in bytes.
+    fn largest_free(&self) -> u64 {
+        self.0.values().copied().max().unwrap_or(0)
     }
 
     /// The first free run of `len` bytes.
@@ -600,8 +608,10 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        l4.ResourceBarrier(&[pool_uav_barrier(&structure)]);
     }
     list.note_gpu_work();
+    list.note_rt_write();
     list.keep(&scratch);
     list.close();
     host.execute(&[&list]);
@@ -749,14 +759,28 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Host structures built/updated/rehydrated by kind, and skipped/defragmented counts for the
+/// 10s integrity summary.
+const C_BLAS_BUILT: usize = 53;
+const C_BLAS_SKIPPED: usize = 54;
+const C_TLAS_BUILT: usize = 55;
+const C_TLAS_SKIPPED: usize = 56;
+const C_GEOM_BUILT: usize = 57;
+const C_GEOM_SKIPPED: usize = 58;
+const C_DEFRAG_MOVED: usize = 59;
+const C_DEFRAG_BYTES: usize = 60;
+const C_REMAP_ACTIVE_MISS: usize = 61;
+const C_LRU_EVICTED: usize = 62;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 63;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
+
+static DECLARED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Per program of the site table (`rafx_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
@@ -781,6 +805,9 @@ fn count(hash: &str, what: usize) {
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(rafx_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;
+    }
+    if what == P_DROPPED {
+        DECLARED_DROPPED.fetch_add(1, Ordering::Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     if what < 3 {
@@ -1497,18 +1524,11 @@ fn wait_for_in_flight(ready: impl FnMut() -> bool) -> bool {
 enum StructureAction {
     BindHost,
     BindEmpty,
-    DropUnbuilt,
 }
 
 #[inline]
-fn structure_action(rt_off: bool, title: Option<u64>, has_built_top: bool) -> StructureAction {
-    if has_built_top {
-        StructureAction::BindHost
-    } else if rt_off || title.is_none() {
-        StructureAction::BindEmpty
-    } else {
-        StructureAction::DropUnbuilt
-    }
+fn structure_action(_rt_off: bool, _title: Option<u64>, has_built_top: bool) -> StructureAction {
+    if has_built_top { StructureAction::BindHost } else { StructureAction::BindEmpty }
 }
 
 struct TopBinding {
@@ -1535,22 +1555,16 @@ fn has_top(title: u64) -> bool {
     map_read().as_ref().and_then(|m| m.get(&title)).is_some_and(|s| s.top)
 }
 
-static DROPPED_UNBUILT_WINDOW: AtomicU64 = AtomicU64::new(0);
-
-/// Returns and clears unbuilt-TLAS RT dispatch drops since the last check.
-pub(crate) fn take_dropped_unbuilt() -> u64 {
-    DROPPED_UNBUILT_WINDOW.swap(0, Ordering::Relaxed)
-}
-
-fn warn_unbuilt_top(title: u64, hash: &str) {
-    static WARNED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
-    if warned.len() < 8 && !warned.contains(&title) {
-        warned.push(title);
-        tracing::warn!(
+fn note_unbuilt_top_fallback(title: u64, hash: &str) {
+    C[C_REMAP_ACTIVE_MISS].fetch_add(1, Ordering::Relaxed);
+    static LOGGED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if logged.len() < 8 && !logged.contains(&title) {
+        logged.push(title);
+        tracing::debug!(
             at = format_args!("{title:#x}"),
             hash,
-            "host ray tracing: dispatch dropped because its top-level structure is not built yet \
+            "host ray tracing: top-level structure still unbuilt after in-flight wait; binding empty host TLAS \
              (first 8 distinct addresses logged)"
         );
     }
@@ -1558,10 +1572,9 @@ fn warn_unbuilt_top(title: u64, hash: &str) {
 
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the host structure mapped at `title`, awaiting any in-flight build/copy if
-/// needed. Null views (`title == None`) and `RAFX_RT=off` use the empty top level; a non-null
-/// top level that is still unbuilt under hardware RT returns `None` so the dispatch is dropped
-/// instead of tracing empty geometry. Counted for the program `hash` (as logs name it), whose
-/// structure view `view` this is.
+/// needed. If no host TLAS exists after in-flight builds finish (or for null views /
+/// `RAFX_RT=off`), falls back to the empty host TLAS so dispatches and `ExecuteIndirect`
+/// never drop.
 ///
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
@@ -1573,7 +1586,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
-    let ready = made();
+    let ready = ready();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1594,6 +1607,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     {
         wait_for_in_flight(|| has_top(addr));
         bound = find_top_binding(addr);
+        if bound.is_none() {
+            note_unbuilt_top_fallback(addr, hash);
+        }
     }
     match structure_action(rt_off, title, bound.is_some()) {
         StructureAction::BindHost => {
@@ -1622,12 +1638,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             list.keep(&ready.empty);
             count(hash, P_BOUND_EMPTY);
             Some((ready.empty_gpu, pool))
-        }
-        StructureAction::DropUnbuilt => {
-            count(hash, P_DROPPED);
-            DROPPED_UNBUILT_WINDOW.fetch_add(1, Ordering::Relaxed);
-            warn_unbuilt_top(title.unwrap_or(0), hash);
-            None
         }
     }
 }
@@ -1662,9 +1672,7 @@ struct Slabs {
     by_id: BTreeMap<u64, Slab>,
     next: u64,
     /// Leases alive and their bytes, for the report.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     leases: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     leased: u64,
 }
 
@@ -1734,6 +1742,200 @@ impl Lease {
         s.leased += len;
         Some(Lease { slab: id, at, len, resource, gpu })
     }
+
+    /// Takes `size` bytes from an already-existing, non-empty slab other than `exclude_slab`.
+    /// Used by slab defragmentation so consolidating sparse slabs never allocates new buffers.
+    fn take_excluding(size: u64, exclude_slab: u64) -> Option<Lease> {
+        let len = size.max(1).next_multiple_of(256);
+        if len > SLAB_OWN {
+            return None;
+        }
+        let mut s = slabs();
+        let (id, at) = s.by_id.iter_mut().find_map(|(&id, b)| {
+            (id != exclude_slab && b.len == SLAB && b.used > 0).then(|| b.free.take(len).map(|at| (id, at)))?
+        })?;
+        let b = s.by_id.get_mut(&id)?;
+        b.used += len;
+        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+        s.leases += 1;
+        s.leased += len;
+        Some(Lease { slab: id, at, len, resource, gpu })
+    }
+}
+
+fn defrag_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("RAFX_RT_DEFRAG").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        )
+    })
+}
+
+fn pick_defrag_victim(slabs: &[(u64, u64, u64, u64)]) -> Option<u64> {
+    let mut victim: Option<(u64, u64)> = None;
+    for &(id, len, used, _) in slabs {
+        if len != SLAB || used == 0 {
+            continue;
+        }
+        if used <= SLAB / 4 && victim.is_none_or(|(_, u)| used < u) {
+            victim = Some((id, used));
+        }
+    }
+    let (victim_id, _) = victim?;
+    let mut max_other_free = 0u64;
+    for &(id, len, used, largest_free) in slabs {
+        if id != victim_id && len == SLAB && used > 0 {
+            max_other_free = max_other_free.max(largest_free);
+        }
+    }
+    (max_other_free >= 64 << 10).then_some(victim_id)
+}
+
+fn defrag_victim(slabs: &Slabs) -> Option<u64> {
+    let summary: Vec<(u64, u64, u64, u64)> = slabs
+        .by_id
+        .iter()
+        .map(|(&id, b)| (id, b.len, b.used, b.free.largest_free()))
+        .collect();
+    pick_defrag_victim(&summary)
+}
+
+static DEFRAG_INFLIGHT: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+fn defrag_inflight() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
+    DEFRAG_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Deferred compaction/relocation of a static BLAS slab recorded onto a command list.
+/// Applied to [`MAP`] ONLY after GPU execution of `CopyRaytracingAccelerationStructure` completes.
+pub(crate) struct DeferredDefrag {
+    key: u64,
+    expected_gpu: u64,
+    new_lease: Arc<Lease>,
+}
+
+impl Drop for DeferredDefrag {
+    fn drop(&mut self) {
+        defrag_inflight().remove(&self.key);
+    }
+}
+
+/// Commits slab defragmentation moves after the GPU command list holding their
+/// `CopyRaytracingAccelerationStructure` commands has finished executing (`host::read_backs`).
+pub(crate) fn commit_defrags(defrags: Vec<DeferredDefrag>) {
+    if defrags.is_empty() {
+        return;
+    }
+    let mut retired = Vec::new();
+    let mut committed = 0u64;
+    let mut bytes = 0u64;
+    {
+        let mut guard = map();
+        if let Some(m) = guard.as_mut() {
+            for d in &defrags {
+                let Some(s) = m.get_mut(&d.key) else { continue };
+                if s.top || s.updatable || s.gpu != d.expected_gpu {
+                    continue;
+                }
+                s.resource = d.new_lease.resource.clone();
+                s.gpu = d.new_lease.gpu;
+                if let Some(old_lease) = s.lease.replace(d.new_lease.clone()) {
+                    retired.push(old_lease);
+                }
+                committed += 1;
+                bytes += d.new_lease.len;
+            }
+        }
+    }
+    if committed > 0 {
+        BOTTOMS.fetch_add(1, Ordering::Release);
+        C[C_DEFRAG_MOVED].fetch_add(committed, Ordering::Relaxed);
+        C[C_DEFRAG_BYTES].fetch_add(bytes, Ordering::Relaxed);
+    }
+    for old in retired {
+        crate::host::retire(old);
+    }
+}
+
+/// Consolidates up to a few small static (non-updatable) BLASes out of the
+/// sparsest <=25%-filled slab into existing fuller slabs. Records only the copy
+/// and barriers at list-record time and defers updating [`MAP`] until GPU completion.
+fn defrag_slabs(l: &HostList, l4: &ID3D12GraphicsCommandList4) -> bool {
+    if !defrag_on() {
+        return false;
+    }
+    let Some(victim_id) = defrag_victim(&slabs()) else {
+        return false;
+    };
+    const MAX_MOVES: usize = 4;
+    struct Candidate {
+        key: u64,
+        old_resource: ID3D12Resource,
+        old_gpu: u64,
+        old_lease: Arc<Lease>,
+        new_lease: Arc<Lease>,
+    }
+    let candidates: Vec<Candidate> = {
+        let guard = map_read();
+        let Some(m) = guard.as_ref() else { return false };
+        let mut inflight = defrag_inflight();
+        let mut out = Vec::with_capacity(MAX_MOVES);
+        for (&dest, s) in m {
+            if out.len() >= MAX_MOVES {
+                break;
+            }
+            if s.top || s.updatable || s.size > SLAB_OWN {
+                continue;
+            }
+            let Some(old_lease) = s.lease.as_ref().filter(|ls| ls.slab == victim_id).cloned() else {
+                continue;
+            };
+            if !inflight.insert(dest) {
+                continue;
+            }
+            let Some(new_lease) = Lease::take_excluding(old_lease.len, victim_id).map(Arc::new) else {
+                inflight.remove(&dest);
+                continue;
+            };
+            out.push(Candidate {
+                key: dest,
+                old_resource: s.resource.clone(),
+                old_gpu: s.gpu,
+                old_lease,
+                new_lease,
+            });
+        }
+        out
+    };
+    if candidates.is_empty() {
+        return false;
+    }
+    l.note_rt_write();
+    for c in candidates {
+        let barriers = [pool_uav_barrier(&c.old_resource), pool_uav_barrier(&c.new_lease.resource)];
+        // SAFETY: open list; source and destination buffers/leases are kept alive until list completion.
+        unsafe {
+            l4.ResourceBarrier(&barriers);
+            l4.CopyRaytracingAccelerationStructure(
+                c.new_lease.gpu,
+                c.old_gpu,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+            );
+            l4.ResourceBarrier(&[pool_uav_barrier(&c.new_lease.resource)]);
+        }
+        l.keep(&c.old_resource);
+        l.keep(&c.new_lease.resource);
+        l.hold(Box::new(c.old_lease));
+        l.hold(Box::new(c.new_lease.clone()));
+        l.defer_rt_defrag(DeferredDefrag {
+            key: c.key,
+            expected_gpu: c.old_gpu,
+            new_lease: c.new_lease,
+        });
+    }
+    true
 }
 
 impl Drop for Lease {
@@ -1759,7 +1961,6 @@ impl Drop for Lease {
 }
 
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
-#[cfg(feature = "diagnostics")]
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
     let own = s.by_id.values().filter(|b| b.len != SLAB).count();
@@ -2249,7 +2450,7 @@ fn slot_needs_remake(now_gpu: Option<u64>, built_gpu: Option<u64>) -> bool {
 /// that now have a host TLAS, and returns `false` if hardware RT has no resolved top level in
 /// any view-heap slot.
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    let Some(ready) = made() else {
+    let Some(ready) = ready() else {
         count(hash, P_DROPPED);
         return false;
     };
@@ -2333,17 +2534,20 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             }
         }
     };
-    let remake_handles: Vec<u64> = {
+    let (remake_handles, stale_built): (Vec<u64>, Vec<Shown>) = {
         let mut guard = heap_slots();
         let s = guard.get_or_insert_with(Slots::default);
+        let mut stale_built = Vec::with_capacity(stale.len());
         for h in &stale {
             if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
+                stale_built.push(old);
             }
         }
         for (t, shown) in map_tops {
-            if !s.built.contains_key(&t) {
-                s.built.insert(t, shown);
+            if s.built.get(&t).is_none_or(|b| b.gpu != shown.gpu)
+                && let Some(old) = s.built.insert(t, shown)
+            {
+                stale_built.push(old);
             }
         }
         let remake: Vec<u64> = s
@@ -2357,8 +2561,11 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         if remake.is_empty() {
             collect_slots(s, &mut titles, &mut active_slots, &mut host_shown);
         }
-        remake
+        (remake, stale_built)
     };
+    for old in stale_built {
+        crate::host::retire(old);
+    }
     if !remake_handles.is_empty() {
         for handle in remake_handles {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
@@ -2382,18 +2589,14 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::warn!(
+            tracing::debug!(
                 hash,
                 active_slots,
-                "host ray tracing: a program that picks structures from the view heap is dispatched while no heap \
-                 slot shows a host top-level structure"
+                "host ray tracing: view-heap RT dispatch with no host TLAS yet after in-flight wait; continuing \
+                 with empty slot fallback"
             );
         });
-        if !rt_off {
-            count(hash, P_DROPPED);
-            DROPPED_UNBUILT_WINDOW.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
+        let _ = rt_off;
     }
     list.note_rt_read();
     true
@@ -2577,8 +2780,20 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
+            let Some(placement) = placed(dest, need, job.top, what) else {
+                C[if job.top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+                if !job.top {
+                    C[C_GEOM_SKIPPED].fetch_add(job.geometries.len() as u64, Ordering::Relaxed);
+                }
+                continue;
+            };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else {
+                C[if job.top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+                if !job.top {
+                    C[C_GEOM_SKIPPED].fetch_add(job.geometries.len() as u64, Ordering::Relaxed);
+                }
+                continue;
+            };
             if let Placement::Block(block, span) = placement {
                 job.block = Some(block);
                 job.span = span.map(|s| (s, need));
@@ -2980,14 +3195,23 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
 fn job(dest: u64, inputs: u64) -> Option<Job> {
-    let refuse = |r: Refusal| -> Option<Job> {
-        r.count();
-        map().as_mut().and_then(|m| gone(m, dest));
-        None
-    };
     let Header { top, flags, count, descs: at } = match header(inputs) {
         Ok(h) => h,
-        Err(r) => return refuse(r),
+        Err(r) => {
+            r.count();
+            C[C_TLAS_SKIPPED].fetch_add(1, Ordering::Relaxed);
+            map().as_mut().and_then(|m| gone(m, dest));
+            return None;
+        }
+    };
+    let refuse = |r: Refusal| -> Option<Job> {
+        r.count();
+        C[if top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+        if !top {
+            C[C_GEOM_SKIPPED].fetch_add(u64::from(count), Ordering::Relaxed);
+        }
+        map().as_mut().and_then(|m| gone(m, dest));
+        None
     };
     let mut job = Job {
         dest,
@@ -3026,7 +3250,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         job.instances = Some((gpu, (gpu & 15) as u32));
         #[cfg(feature = "diagnostics")]
         {
-            let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
+            let mut d = vec![[0u32; 16]; count as usize];
             // SAFETY: plain data of that many bytes.
             let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
             // Title memory holds the descriptions as the CPU wrote them, which is
@@ -3040,7 +3264,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+    for i in 0..u64::from(count) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
@@ -3129,10 +3353,6 @@ fn vertex_bytes(format: u32) -> u64 {
 type Seen = Source;
 #[cfg(not(feature = "diagnostics"))]
 type Seen = ();
-
-/// Geometries of one bottom level the host builds and sizes at most (the rest of a longer
-/// list are not built).
-const MOST_GEOMETRIES: u32 = 1 << 16;
 
 /// The 24-byte D3D12 inputs at `at` (type, flags, count, layout, pointer) as the host takes
 /// them: the level, the D3D12 build flags (the title's bits above them dropped), the count, the
@@ -3236,37 +3456,85 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// Keep the traversal preference consistent between sizing, builds and updates.
-/// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
-/// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
-/// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
-/// `RAFX_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
-fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Off,
-        TlasOnly,
-        All,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastTraceMode {
+    Off,
+    TlasOnly,
+    All,
+    FastBuild,
+}
+
+fn parse_fast_trace_mode(val: Option<&str>) -> FastTraceMode {
+    match val.map(str::trim) {
+        Some("0" | "off") => FastTraceMode::Off,
+        Some("all" | "blas") => FastTraceMode::All,
+        Some("fast-build" | "fast_build") => FastTraceMode::FastBuild,
+        _ => FastTraceMode::TlasOnly,
     }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("RAFX_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
-    });
+}
+
+fn resolve_build_flags(top: bool, flags: u32, mode: FastTraceMode, blas_fast_build: bool) -> u32 {
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
-    let promote = match mode {
-        Mode::Off => false,
-        Mode::TlasOnly => top,
-        Mode::All => top || flags & allow_update == 0,
-    };
-    if promote {
-        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
-        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
-        (flags & !fast_build) | fast_trace
-    } else {
-        flags
+    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    let non_refit_blas = !top && (flags & allow_update == 0);
+    match mode {
+        FastTraceMode::Off => {
+            if non_refit_blas && blas_fast_build {
+                (flags & !fast_trace) | fast_build
+            } else {
+                flags
+            }
+        }
+        FastTraceMode::TlasOnly => {
+            if top {
+                (flags & !fast_build) | fast_trace
+            } else if non_refit_blas && blas_fast_build {
+                (flags & !fast_trace) | fast_build
+            } else {
+                flags
+            }
+        }
+        FastTraceMode::All => {
+            if top || flags & allow_update == 0 {
+                (flags & !fast_build) | fast_trace
+            } else {
+                flags
+            }
+        }
+        FastTraceMode::FastBuild => {
+            if top || flags & allow_update == 0 {
+                (flags & !fast_trace) | fast_build
+            } else {
+                flags
+            }
+        }
     }
+}
+
+fn parse_blas_fast_build(rt_fast_build: Option<&str>, rt_blas_fast_build: Option<&str>) -> bool {
+    let is_off = |v: Option<&str>| {
+        v.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    };
+    !is_off(rt_fast_build) && !is_off(rt_blas_fast_build)
+}
+
+/// Keep the traversal preference consistent between sizing, builds and updates.
+/// Default promotes TLAS (`top`) to `PREFER_FAST_TRACE` and sets non-refitted static BLASes
+/// (`!top && ALLOW_UPDATE == 0`) to `PREFER_FAST_BUILD` (cuts BLAS build time without the
+/// ~1.47x size inflation of `PREFER_FAST_TRACE` on static BLASes, issue #66). Set
+/// `RAFX_RT_FAST_TRACE=all|fast-build|0`, `RAFX_RT_FAST_BUILD=0|off|false`, or
+/// `RAFX_RT_BLAS_FAST_BUILD=0|off|false` to override.
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static MODE: std::sync::OnceLock<(FastTraceMode, bool)> = std::sync::OnceLock::new();
+    let &(mode, blas_fast_build) = MODE.get_or_init(|| {
+        let mode = parse_fast_trace_mode(std::env::var("RAFX_RT_FAST_TRACE").ok().as_deref());
+        let rt_fast = std::env::var("RAFX_RT_FAST_BUILD").ok();
+        let blas_fast = std::env::var("RAFX_RT_BLAS_FAST_BUILD").ok();
+        let blas_fast_build = parse_blas_fast_build(rt_fast.as_deref(), blas_fast.as_deref());
+        (mode, blas_fast_build)
+    });
+    resolve_build_flags(top, flags, mode, blas_fast_build)
 }
 
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
@@ -3356,7 +3624,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+            for i in 0..u64::from(h.count) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
@@ -3599,6 +3867,11 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
+    let job_counts = (
+        jobs.iter().filter(|j| !j.top).count() as u64,
+        jobs.iter().filter(|j| j.top).count() as u64,
+        jobs.iter().filter(|j| !j.top).map(|j| j.geometries.len() as u64).sum::<u64>(),
+    );
     let mut tops = Vec::new();
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
@@ -3615,6 +3888,9 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+        C[C_BLAS_SKIPPED].fetch_add(job_counts.0, Ordering::Relaxed);
+        C[C_TLAS_SKIPPED].fetch_add(job_counts.1, Ordering::Relaxed);
+        C[C_GEOM_SKIPPED].fetch_add(job_counts.2, Ordering::Relaxed);
     }
 }
 
@@ -3784,7 +4060,7 @@ fn reuse_requires_matching_vertices_indices_and_transforms() {
     jobs[1].dest = 512;
     assert_eq!(stream_sources(&jobs), [None, Some(0)]);
     // SAFETY: sample constructs the triangle variant.
-    unsafe { jobs[1].geometries[0].Anonymous.Triangles.VertexBuffer.StartAddress = 4096; }
+    jobs[1].geometries[0].Anonymous.Triangles.VertexBuffer.StartAddress = 4096;
     assert_eq!(stream_sources(&jobs), [None, None]);
     jobs[1] = sample();
     jobs[1].decodes.push((0, (4096, 0), 1, false, 64));
@@ -3816,7 +4092,15 @@ fn record_jobs(
     out_tops: &mut Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)>,
 ) -> bool {
     let _zone = rafx_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+        for j in &jobs {
+            C[if j.top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+            if !j.top {
+                C[C_GEOM_SKIPPED].fetch_add(j.geometries.len() as u64, Ordering::Relaxed);
+            }
+        }
+        return false;
+    };
     place_transforms(l, &mut jobs);
     let sources = if rehydrate && jobs.len() > 1 {
         stream_sources(&jobs)
@@ -3893,6 +4177,10 @@ fn record_jobs(
         jobs.retain(|j| {
             if j.decodes.is_empty() && j.positions.is_empty() {
                 return true;
+            }
+            C[if j.top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+            if !j.top {
+                C[C_GEOM_SKIPPED].fetch_add(j.geometries.len() as u64, Ordering::Relaxed);
             }
             map().as_mut().and_then(|m| gone(m, j.dest));
             false
@@ -4002,11 +4290,13 @@ fn record_jobs(
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top && job.count > 0 && job.array.is_none() {
                 // No room for its instance array (counted).
+                C[C_TLAS_SKIPPED].fetch_add(1, Ordering::Relaxed);
                 map().as_mut().and_then(|m| gone(m, job.dest));
                 continue;
             }
             if job.top && job.count > 0 && instances.is_none() {
                 Refusal::NoCopy.count();
+                C[C_TLAS_SKIPPED].fetch_add(1, Ordering::Relaxed);
                 map().as_mut().and_then(|m| gone(m, job.dest));
                 continue;
             }
@@ -4069,10 +4359,18 @@ fn record_jobs(
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
+                C[if job.top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+                if !job.top {
+                    C[C_GEOM_SKIPPED].fetch_add(job.geometries.len() as u64, Ordering::Relaxed);
+                }
                 gone(m, job.dest);
                 continue;
             };
             if updating && !m.get(&job.dest).is_some_and(|s| s.gpu == gpu && s.top == job.top && s.updatable) {
+                C[if job.top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+                if !job.top {
+                    C[C_GEOM_SKIPPED].fetch_add(job.geometries.len() as u64, Ordering::Relaxed);
+                }
                 gone(m, job.dest);
                 continue;
             }
@@ -4085,6 +4383,10 @@ fn record_jobs(
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                    C[if job.top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+                    if !job.top {
+                        C[C_GEOM_SKIPPED].fetch_add(job.geometries.len() as u64, Ordering::Relaxed);
+                    }
                     gone(m, job.dest);
                     continue;
                 }
@@ -4095,6 +4397,10 @@ fn record_jobs(
                 // than the title gave it)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                    C[if job.top { C_TLAS_SKIPPED } else { C_BLAS_SKIPPED }].fetch_add(1, Ordering::Relaxed);
+                    if !job.top {
+                        C[C_GEOM_SKIPPED].fetch_add(job.geometries.len() as u64, Ordering::Relaxed);
+                    }
                     gone(m, job.dest);
                     continue;
                 }
@@ -4219,6 +4525,12 @@ fn record_jobs(
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            if job.top {
+                C[C_TLAS_BUILT].fetch_add(1, Ordering::Relaxed);
+            } else {
+                C[C_BLAS_BUILT].fetch_add(1, Ordering::Relaxed);
+                C[C_GEOM_BUILT].fetch_add(job.geometries.len() as u64, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -4380,6 +4692,11 @@ fn record_jobs(
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
         l4.ResourceBarrier(&after);
+    }
+    if let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>()
+        && defrag_slabs(l, &l4)
+    {
+        passes = true;
     }
     out_tops.extend(tops);
     give_sizes(l, post.as_ref(), &jobs, &descs);
@@ -5924,21 +6241,17 @@ fn positions_report(frames: f64, delta: &[u32]) {
 }
 
 /// Counter values at the last report: the sites' cells, instance misses.
-#[cfg(feature = "diagnostics")]
 static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// The title's failed allocations of structure memory at the last report.
-#[cfg(feature = "diagnostics")]
 static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// The report's lines (diagnostics): what the hooks built, refused and bound, and the counts
-/// of the sites with a candidate body.
-#[cfg(feature = "diagnostics")]
+/// The report's lines: release `RT: 10s` integrity summary at INFO plus diagnostics breakdown.
 pub(crate) fn report(frames: f64) {
     let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let pc: Vec<Vec<u64>> = P.iter().map(|p| p.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect()).collect();
-    let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
-    let per = |i: usize| c[i] as f64 / frames;
+    let declared_dropped = DECLARED_DROPPED.swap(0, Ordering::Relaxed);
+    let per = |i: usize| c[i] as f64 / frames.max(1.0);
     let tier = TIER.load(Ordering::Relaxed);
     let Some(ready) = made() else {
         tracing::debug!(
@@ -5954,12 +6267,6 @@ pub(crate) fn report(frames: f64) {
     let (alive, bytes, tops) = map_read().as_ref().map_or((0, 0, 0), |m| {
         (m.len(), m.values().map(|s| s.size).sum::<u64>(), m.values().filter(|s| s.top).count())
     });
-    let refused: Vec<String> = Refusal::ALL
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| c[C_REFUSED + i] > 0)
-        .map(|(i, r)| format!("{} {:.2}", r.name(), per(C_REFUSED + i)))
-        .collect();
     // SAFETY: the counts buffer's mapping, COUNTS_DWORDS dwords; shaders add to it while it
     // is read (a count may be one behind).
     let now: Vec<u32> = unsafe {
@@ -5971,7 +6278,106 @@ pub(crate) fn report(frames: f64) {
     }
     let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(n, l)| n.wrapping_sub(*l)).collect();
     *last = now;
+    drop(last);
     let misses = delta[rafx_shader::emit::sites::RT_COUNTS as usize];
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let slab_counts_now = slab_counts();
+    let slab_bytes = slab_counts_now.3;
+    let refused_total: u64 = (0..Refusal::ALL.len()).map(|i| c[C_REFUSED + i]).sum::<u64>()
+        + c[C_LARGER]
+        + c[C_UNPLACED]
+        + c[C_SCRATCH_NONE]
+        + c[C_SCRATCH_NOT_OWNED]
+        + c[C_SCRATCH_SHORT]
+        + c[C_SCRATCH_UNALIGNED];
+    let skipped_total = c[C_BLAS_SKIPPED] + c[C_TLAS_SKIPPED];
+    let why_sum = refused_total + c[C_NO_LIST] + c[C_NO_MEMORY];
+    let blas_built = c[C_BLAS_BUILT];
+    let blas_skipped = c[C_BLAS_SKIPPED];
+    let blas_total = blas_built + blas_skipped;
+    let tlas_built = c[C_TLAS_BUILT];
+    let tlas_skipped = c[C_TLAS_SKIPPED];
+    let tlas_total = tlas_built + tlas_skipped;
+    let geom_built = c[C_GEOM_BUILT];
+    let geom_skipped = c[C_GEOM_SKIPPED];
+    let geom_total = geom_built + geom_skipped;
+    let dispatches_dropped_not_ready = pc.iter().map(|n| n[P_DROPPED]).sum::<u64>() + declared_dropped;
+    let failed = crate::bvh::alloc_failures();
+    let failed_delta = failed.map(|n| n.saturating_sub(FAILURES_SEEN.swap(n, Ordering::Relaxed)));
+    let title_failed_allocations = failed_delta.unwrap_or(0);
+    tracing::info!(
+        "RT: 10s structures_mb={:.2} slab_mb={:.2} refused={} instance_misses={} skipped_total={} \
+         why_sum={} blas={}/{} tlas={}/{} geom={}/{} built_blas={} built_tlas={} built_geom={} \
+         active_misses={} remap_active_miss={} lru_evicted={} dispatches_dropped_not_ready={} \
+         title_failed_allocations={} updates_without_source={} copies_without_source={} \
+         defrag_moved={} defrag_mb={:.2}",
+        mb(bytes),
+        mb(slab_bytes),
+        refused_total,
+        misses,
+        skipped_total,
+        why_sum,
+        blas_skipped,
+        blas_total,
+        tlas_skipped,
+        tlas_total,
+        geom_skipped,
+        geom_total,
+        blas_built,
+        tlas_built,
+        geom_built,
+        misses,
+        c[C_REMAP_ACTIVE_MISS],
+        c[C_LRU_EVICTED],
+        dispatches_dropped_not_ready,
+        title_failed_allocations,
+        c[C_UPDATE_WITHOUT],
+        c[C_COPY_WITHOUT],
+        c[C_DEFRAG_MOVED],
+        mb(c[C_DEFRAG_BYTES]),
+    );
+    #[cfg(feature = "diagnostics")]
+    report_diagnostics(
+        frames,
+        ready,
+        &c,
+        &pc,
+        alive,
+        bytes,
+        tops,
+        &delta,
+        misses,
+        slab_counts_now,
+        (failed, failed_delta),
+    );
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (frames, alive, tops);
+}
+
+#[cfg(feature = "diagnostics")]
+#[allow(clippy::too_many_arguments)]
+fn report_diagnostics(
+    frames: f64,
+    ready: &Ready,
+    c: &[u64],
+    pc: &[Vec<u64>],
+    alive: usize,
+    bytes: u64,
+    tops: usize,
+    delta: &[u32],
+    misses: u32,
+    (leases, leased, slabs, slab_bytes, own): (u64, u64, usize, u64, usize),
+    (failed, failed_delta): (Option<u64>, Option<u64>),
+) {
+    let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
+    let per = |i: usize| c[i] as f64 / frames;
+    let tier = TIER.load(Ordering::Relaxed);
+    let refused: Vec<String> = Refusal::ALL
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| c[C_REFUSED + i] > 0)
+        .map(|(i, r)| format!("{} {:.2}", r.name(), per(C_REFUSED + i)))
+        .collect();
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
@@ -6022,7 +6428,6 @@ pub(crate) fn report(frames: f64) {
         lp(L_TAKEN),
     );
     {
-        let (leases, leased, slabs, slab_bytes, own) = slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         tracing::debug!(
             "  host ray tracing, prebuilt structures (rehydrated, ended with their memory): ranges held {leases} ({:.1} MB) \
@@ -6125,8 +6530,6 @@ pub(crate) fn report(frames: f64) {
     {
         let (arena, arena_bytes, other, other_bytes) = block_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
-        let failed = crate::bvh::alloc_failures();
-        let failed_delta = failed.map(|n| n.saturating_sub(FAILURES_SEEN.swap(n, Ordering::Relaxed)));
         tracing::debug!(
             "  host ray tracing, the title's structure memory (host buffers named by their card address): blocks \
              alive, the arena's {arena} ({:.1} MB), the others' (top levels, cube, quad) {other} ({:.1} MB); per \
@@ -6698,12 +7101,43 @@ mod g2_integrity_tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
-    fn structure_action_refuses_empty_fallback_for_unbuilt_non_null_tlas() {
+    fn structure_action_binds_host_or_falls_back_cleanly_without_dropping() {
         assert_eq!(structure_action(false, Some(0x1234_0000), true), StructureAction::BindHost);
-        assert_eq!(structure_action(false, Some(0x1234_0000), false), StructureAction::DropUnbuilt);
+        assert_eq!(structure_action(false, Some(0x1234_0000), false), StructureAction::BindEmpty);
         assert_eq!(structure_action(false, None, false), StructureAction::BindEmpty);
         assert_eq!(structure_action(true, Some(0x1234_0000), false), StructureAction::BindEmpty);
         assert_eq!(structure_action(true, None, false), StructureAction::BindEmpty);
+    }
+
+    #[test]
+    fn parse_blas_fast_build_honors_rt_and_blas_off_switches() {
+        assert!(parse_blas_fast_build(None, None));
+        assert!(parse_blas_fast_build(Some("1"), None));
+        assert!(!parse_blas_fast_build(Some("off"), None));
+        assert!(!parse_blas_fast_build(Some("OFF"), None));
+        assert!(!parse_blas_fast_build(Some("0"), None));
+        assert!(!parse_blas_fast_build(Some(" false "), None));
+        assert!(!parse_blas_fast_build(None, Some("off")));
+        assert!(!parse_blas_fast_build(None, Some("0")));
+        assert!(!parse_blas_fast_build(None, Some("false")));
+    }
+
+    #[test]
+    fn defrag_victim_only_triggers_when_sparse_and_other_slab_has_room() {
+        let mut r1 = Runs::new(SLAB);
+        assert_eq!(r1.take(256 << 10), Some(0));
+        // Single sparse slab with nowhere else to move: no victim chosen.
+        assert_eq!(pick_defrag_victim(&[(0, SLAB, 256 << 10, r1.largest_free())]), None);
+        // Second non-empty slab with >64 KiB free: first sparse slab (used <= 1 MiB) is chosen.
+        let mut r2 = Runs::new(SLAB);
+        assert_eq!(r2.take(2 << 20), Some(0));
+        assert_eq!(
+            pick_defrag_victim(&[
+                (0, SLAB, 256 << 10, r1.largest_free()),
+                (1, SLAB, 2 << 20, r2.largest_free()),
+            ]),
+            Some(0)
+        );
     }
 
     #[test]
@@ -6762,5 +7196,33 @@ mod g2_integrity_tests {
             assert_eq!(parse_rt_off(Some(off_val)), Some(true), "{off_val:?}");
         }
         assert_eq!(parse_rt_off(Some("bogus")), None);
+    }
+
+    #[test]
+    fn resolve_build_flags_prefers_fast_build_on_static_blas_only() {
+        let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let allow_compact = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+        // Default (TlasOnly + blas_fast_build): TLAS gets FAST_TRACE, static BLAS gets FAST_BUILD.
+        assert_eq!(resolve_build_flags(true, fast_build, FastTraceMode::TlasOnly, true), fast_trace);
+        assert_eq!(
+            resolve_build_flags(false, allow_compact | fast_trace, FastTraceMode::TlasOnly, true),
+            allow_compact | fast_build
+        );
+        // Updatable BLAS keeps title's flags untouched so initial build & refit always match.
+        assert_eq!(
+            resolve_build_flags(false, allow_update | fast_trace, FastTraceMode::TlasOnly, true),
+            allow_update | fast_trace
+        );
+        // Opting out of static BLAS fast build preserves legacy TlasOnly behavior.
+        assert_eq!(
+            resolve_build_flags(false, allow_compact, FastTraceMode::TlasOnly, false),
+            allow_compact
+        );
+        // FastBuild forces static BLAS & TLAS to FAST_BUILD.
+        assert_eq!(resolve_build_flags(true, fast_trace, FastTraceMode::FastBuild, true), fast_build);
+        assert_eq!(resolve_build_flags(false, allow_update, FastTraceMode::FastBuild, true), allow_update);
     }
 }

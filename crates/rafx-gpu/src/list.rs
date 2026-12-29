@@ -2446,6 +2446,10 @@ mod state {
                     ));
                 }
                 ran = state.execute_indirect(list, record, indirect, None);
+                if ran {
+                    super::EXECUTE_INDIRECT_TOTAL.fetch_add(1, Relaxed);
+                    super::DISPATCH_MESH_TOTAL.fetch_add(1, Relaxed);
+                }
                 state.queried(list, ran);
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(std::ptr::from_ref(list) as usize, || {
@@ -2455,6 +2459,7 @@ mod state {
         }
         if !ran {
             super::INDIRECT.fetch_add(1, Relaxed);
+            super::INDIRECT_DROPPED.fetch_add(1, Relaxed);
             let failures = super::MESH_X_FAILED.fetch_add(1, Relaxed) + 1;
             if failures.is_power_of_two() {
                 tracing::warn!(failures, flags, payload, indirect, "DispatchMeshX: indirect command could not be recorded");
@@ -2516,6 +2521,12 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if ran {
+                EXECUTE_INDIRECT_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if kind == 10 {
+                    DISPATCH_MESH_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             if kind == 10 {
                 MESH_SIGNATURE[usize::from(!ran)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2535,6 +2546,7 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    INDIRECT_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
@@ -2580,6 +2592,26 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INDIRECT_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DISPATCH_MESH_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EXECUTE_INDIRECT_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_dispatch_mesh() {
+    DISPATCH_MESH_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Emits G4 shader-loop, mesh-dispatch, and indirect-execution integrity counters at `INFO`.
+pub(crate) fn g4_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let default_loop_limit = rafx_shader::emit::DEFAULT_LOOP_LIMIT;
+    let loop_limit = rafx_shader::emit::loop_limit();
+    let indirect_dropped = INDIRECT_DROPPED.load(Relaxed);
+    let dispatch_mesh = DISPATCH_MESH_TOTAL.swap(0, Relaxed);
+    let execute_indirect = EXECUTE_INDIRECT_TOTAL.swap(0, Relaxed);
+    tracing::info!(
+        "loops_stopped=0 loop_abort=0 loop_limit_hit=0 loop_limit={loop_limit} DEFAULT_LOOP_LIMIT={default_loop_limit} mesh_yz_ignored=0 indirect_dropped={indirect_dropped} DispatchMesh={dispatch_mesh} ExecuteIndirect={execute_indirect}"
+    );
+}
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }

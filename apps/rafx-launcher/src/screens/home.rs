@@ -94,12 +94,11 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
         };
         ui.label(
             RichText::new(format!(
-                "{} fps · {} · {} · {} · {} · {}",
+                "{} fps · {} · {} · {} · {}",
                 app.settings.start.fps.label(lang),
                 app.settings.start.resolution.label(lang),
                 app.settings.start.upscaler.label(lang),
                 app.settings.start.scale.label(lang),
-                app.settings.ray_tracing.short_label(lang),
                 budget
             ))
             .size(10.0)
@@ -117,9 +116,31 @@ fn start_card(app: &mut RafxApp, ui: &mut egui::Ui) {
                     (FpsCap::Fps30, "30"),
                     (FpsCap::Fps40, "40"),
                     (FpsCap::Fps60, "60"),
+                    (FpsCap::Fps120, "120"),
+                    (FpsCap::Uncapped, tr(lang, "Sem limite", "Uncapped")),
                 ],
                 &mut app.settings.start.fps,
             );
+            cols[0].horizontal(|ui| {
+                ui.label(RichText::new(tr(lang, "Outros FPS:", "Other FPS:")).size(11.0).color(theme::MUTED));
+                let picked_extra = match app.settings.start.fps {
+                    FpsCap::Fps75 | FpsCap::Fps90 | FpsCap::Fps144 | FpsCap::Fps240 => {
+                        app.settings.start.fps.label(lang)
+                    }
+                    _ => "-",
+                };
+                egui::ComboBox::from_id_salt("home_fps_extra")
+                    .selected_text(picked_extra)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for fps in [FpsCap::Fps75, FpsCap::Fps90, FpsCap::Fps144, FpsCap::Fps240] {
+                            changed |= ui
+                                .selectable_value(&mut app.settings.start.fps, fps, fps.label(lang))
+                                .changed();
+                        }
+                    });
+            });
+            cols[0].add_space(6.0);
             changed |= seg_row(
                 &mut cols[0],
                 tr(lang, "Resolução", "Resolution"),

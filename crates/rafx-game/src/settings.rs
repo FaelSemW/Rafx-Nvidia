@@ -44,6 +44,8 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// Placeholder flag from benchmark configs (`neural_rendering = off`); kept off.
+    NeuralRendering,
     /// The pictures frame generation makes to each of the title's frames
     /// (`rafx_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -99,10 +101,10 @@ impl Target {
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::Upscaler => Some("off (title's own)"),
             Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction => Some("off"),
+            Target::RayReconstruction | Target::NeuralRendering => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
@@ -132,6 +134,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::NeuralRendering
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -511,7 +514,18 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("75", 75.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("240", 240.0),
+            c("uncapped", 0.0),
+        ],
         when: When::Now,
         env: Some("RAFX_FRAME_RATE"),
     },
@@ -583,6 +597,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("RAFX_RR"),
+    },
+    Setting {
+        key: "neural_rendering",
+        page: Page::Picture,
+        label: "Neural rendering",
+        about: "Neural rendering hint preserved for benchmark compatibility (off by default).",
+        target: Target::NeuralRendering,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("neural rendering hint at launch"),
+        env: None,
     },
     Setting {
         key: "frame_generation",
@@ -871,7 +895,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("RAFX_PERF_ALERTS"),
     },
-    untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
+    untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("75", 75.0), c("90", 90.0), c("120", 120.0), c("144", 144.0), c("240", 240.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),

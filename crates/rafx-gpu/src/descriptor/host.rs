@@ -71,9 +71,10 @@ pub(crate) struct HostHeap {
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
+    /// The table of element strides and title view addresses by host slot
     /// (`rafx_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
+    /// `SLOT_STRIDES_BYTES` bytes, its GPU address, and its `Arc<Strides>`.
+    strides: Option<(u64, std::sync::Arc<Strides>)>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`rafx_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -439,10 +440,9 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let table = |what: &'static str| {
+        let table = |what: &'static str, bytes: u64| {
             (!sampler)
                 .then(|| {
-                    let bytes = u64::from(rafx_shader::emit::SLOT_STRIDES_COUNT) * 4;
                     // Read by shaders, only written by the CPU: in the card's
                     // memory, as the lists' scratch memory.
                     let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
@@ -460,9 +460,16 @@ impl HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot");
-        let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
+        let strides = table(
+            "element strides by view heap slot",
+            u64::from(rafx_shader::emit::SLOT_STRIDES_BYTES),
+        )
+        .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Strides::new(buffer, data))));
+        let shifts = table(
+            "raw view shifts by view heap slot",
+            u64::from(rafx_shader::emit::SLOT_STRIDES_COUNT) * 4,
+        )
+        .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -532,7 +539,9 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            let strides = h.strides.as_ref().map(|s| s.1.clone());
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
+            crate::rt::ensure_ready();
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
@@ -1277,7 +1286,7 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(|s| s.0)
     }
 
     /// The GPU address of the table of raw view shifts by host slot (view
@@ -1299,9 +1308,13 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
+    pub(crate) fn set_address(&self, index: u32, address: u64) {
+        write_address(self.strides.as_ref().map(|s| &*s.1), index, address);
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides.as_ref().map(|s| &s.1.buffer)
     }
 
     /// Makes host slot `index` (title slot `handle`) null again if it shows
@@ -1460,14 +1473,16 @@ impl HostHeap {
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        if let Some((_, _, data)) = &self.strides
+        if let Some((_, strides)) = &self.strides
             && index < rafx_shader::emit::SLOT_STRIDES_COUNT
         {
             if self.mirror.as_ref().is_none_or(|m| m.stride_changes(index, stride_val)) {
                 // SAFETY: inside the mapping; shaders read it while we write (a
                 // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+                unsafe { (strides.card as *mut u32).add(index as usize).write_volatile(stride_val) };
             }
+            let address = view.map_or(0, view_title_address);
+            write_address(Some(strides), index, address);
         }
         if stride.is_none() && self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
             return;
@@ -1544,6 +1559,7 @@ impl HostHeap {
             null_view(self.cpu(index));
         }
         self.set_shift(index, 0);
+        self.set_address(index, 0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, 0);
         if !self.held_by_lists(index) {
@@ -1571,6 +1587,7 @@ impl HostHeap {
         let kept = make(view, self.cpu(index));
         let stand_in = if kept.is_none() { neutral_for(view, self.cpu(index)) } else { None };
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+        self.set_address(index, if kept.is_some() { view_title_address(view) } else { 0 });
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
@@ -1586,6 +1603,7 @@ impl HostHeap {
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
         null_for(view, self.cpu(index));
         self.set_shift(index, 0);
+        self.set_address(index, 0);
     }
 
     /// Notes whether dynamic slot `index` currently holds a resource in `kept`.
@@ -2521,6 +2539,58 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// out: the unlock of the lock its maker holds, at every view made. So a
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
+pub(crate) struct Strides<B = ID3D12Resource> {
+    buffer: B,
+    card: usize,
+    held_addresses: Box<[std::sync::atomic::AtomicU64]>,
+}
+// SAFETY: `buffer` owns the mapping for as long as `Strides` lives; a slot's
+// stride/address entry has one writer at a time.
+unsafe impl Send for Strides<ID3D12Resource> {}
+// SAFETY: as above.
+unsafe impl Sync for Strides<ID3D12Resource> {}
+
+impl<B> Strides<B> {
+    /// Over the table mapped at `card`, kept alive by `buffer`:
+    /// `SLOT_STRIDES_COUNT` stride dwords followed by `SLOT_STRIDES_COUNT`
+    /// address qwords at [`rafx_shader::emit::SLOT_ADDRESSES_AT`].
+    fn new(buffer: B, card: usize) -> Self {
+        let held_addresses = (0..rafx_shader::emit::SLOT_STRIDES_COUNT)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        Self {
+            buffer,
+            card,
+            held_addresses,
+        }
+    }
+}
+
+/// Writes the console/structure VA (`address`) for host view-heap slot
+/// `index` into the `SLOT_STRIDES` companion address table (`SLOT_ADDRESSES_AT`).
+pub(super) fn write_address<B>(strides: Option<&Strides<B>>, index: u32, address: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some((strides, held)) = strides.and_then(|s| Some((s, s.held_addresses.get(index as usize)?))) else {
+        return;
+    };
+    if held.load(Relaxed) == address {
+        return;
+    }
+    held.store(address, Relaxed);
+    let offset = rafx_shader::emit::SLOT_ADDRESSES_AT as usize + (index as usize) * 8;
+    // SAFETY: `card` maps `SLOT_STRIDES_BYTES` bytes (`SLOT_ADDRESSES_AT + SLOT_STRIDES_COUNT * 8`),
+    // 8-byte aligned, with one writer per slot at a time.
+    unsafe { ((strides.card + offset) as *mut u64).write_volatile(address) };
+}
+
+/// Title virtual address backed by `view` (buffer range base or RT structure VA).
+pub(crate) fn view_title_address(view: &View) -> u64 {
+    buffer_range(view)
+        .map(|r| r.0)
+        .or_else(|| crate::bvh::structure_view(view))
+        .unwrap_or(0)
+}
+
 pub(crate) struct Shifts<B = ID3D12Resource> {
     /// Backing resource owning the mapped memory at `card`, kept alive for as
     /// long as any `Arc<Shifts>` (including `stage::REGION`) exists (rafx #5488).
@@ -2913,6 +2983,9 @@ fn buffer_srv_on(
     // 16 bytes at or below its bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
+    if structured.NumElements == 0 {
+        return None;
+    }
     let title_raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let element = match () {
         () if title_raw => 4,
@@ -3075,6 +3148,9 @@ fn buffer_uav(
     let format = desc.Format;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    if buffer.NumElements == 0 {
+        return None;
+    }
     let title_raw = format == DXGI_FORMAT_R32_TYPELESS && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     let element = if buffer.StructureByteStride > 0 {
         u64::from(buffer.StructureByteStride)
@@ -3991,6 +4067,26 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     Some(texture.clone())
 }
 
+/// Returns true if the unordered buffer `view` is raw or structured (which
+/// shader translation lowers to a raw `RWByteAddressBuffer`), so a null
+/// fallback descriptor must use `R32_TYPELESS` + `D3D12_BUFFER_UAV_FLAG_RAW`.
+fn null_buffer_uav_is_raw(view: &View) -> bool {
+    let words: Option<&[u32]> = match view {
+        View::Unordered(_, _, Some(d)) => Some(&d[..]),
+        View::Placed(true, resource, d) if resource[0] == 1 => Some(&d[..10]),
+        _ => None,
+    };
+    words.and_then(|w| w.try_into().ok()).is_some_and(|w: &[u32; 10]| {
+        let d = uav_desc(w);
+        // SAFETY: buffer UAV union member is valid when the view is a buffer UAV.
+        let b = unsafe { d.Anonymous.Buffer };
+        b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0
+            || b.StructureByteStride > 0
+            || d.Format == DXGI_FORMAT_UNKNOWN
+            || d.Format == DXGI_FORMAT_R32_TYPELESS
+    })
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -4027,10 +4123,24 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
+        if null_buffer_uav_is_raw(view) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 1,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            }
+        } else {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            }
         }
     } else {
         null_uav_desc(dimension)
@@ -4327,5 +4437,25 @@ mod tests {
         assert_eq!(s.clear_range_count(3, 4), 1);
         assert_eq!(s.take(1), Some(3));
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn null_buffer_uav_matches_raw_vs_typed_kind() {
+        let mut raw_words = [0u32; 10];
+        raw_words[0] = DXGI_FORMAT_R32_TYPELESS.0 as u32;
+        raw_words[1] = 1; // D3D12_UAV_DIMENSION_BUFFER
+        raw_words[8] = D3D12_BUFFER_UAV_FLAG_RAW.0 as u32;
+        assert!(null_buffer_uav_is_raw(&View::Unordered(0, 0, Some(raw_words))));
+
+        let mut structured_words = [0u32; 10];
+        structured_words[0] = DXGI_FORMAT_UNKNOWN.0 as u32;
+        structured_words[1] = 1;
+        structured_words[5] = 16; // StructureByteStride
+        assert!(null_buffer_uav_is_raw(&View::Unordered(0, 0, Some(structured_words))));
+
+        let mut typed_words = [0u32; 10];
+        typed_words[0] = DXGI_FORMAT_R32_UINT.0 as u32;
+        typed_words[1] = 1;
+        assert!(!null_buffer_uav_is_raw(&View::Unordered(0, 0, Some(typed_words))));
     }
 }

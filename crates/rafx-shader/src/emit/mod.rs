@@ -115,12 +115,15 @@ mod meshexact;
 mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+mod ray_tile_rows;
 mod rect;
 mod sampler;
+mod sel_skips;
 #[expect(dead_code, reason = "shader.rs retains the legacy loop report writer and encoder for diagnostics compatibility")]
 mod shader;
 mod threading;
 pub mod validator;
+mod water_tile_slots;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -131,9 +134,12 @@ pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    SHIFT_STRUCTURE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE,
+    USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
+    view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -304,6 +310,19 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Native lifted traversal queries read structure descriptors dynamically from the view heap.
+    pub heap_structures: bool,
+    /// Per-program DXR `RayQuery` lifting status (`[bvh64, bvh32]` found/lifted, fallback, skip reason).
+    pub ray_queries: RayQueries,
+}
+
+/// Summary of BVH traversal loops discovered and lifted to DXR `RayQuery` inside one program.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    pub found: [u16; 2],
+    pub lifted: [u16; 2],
+    pub fallback: bool,
+    pub why: Option<String>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -337,12 +356,31 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Brings a console program into the form this host translates, where one differs from the
+/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
+/// a slot a lane ([`water_tile_slots`]), and on any host the atmosphere's tile lists hold only
+/// tiles of the picture ([`ray_tile_rows`]). Returns whether the program changed.
+pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
+    match c.digest {
+        water_tile_slots::CONTAINER => {
+            lower::host_max_wave() == 32
+                && water_tile_slots::on()
+                && water_tile_slots::rewrite(native)
+        }
+        ray_tile_rows::CONTAINER => ray_tile_rows::on() && ray_tile_rows::rewrite(native),
+        _ => false,
+    }
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = rafx_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
+    // The water light's and raymarcher's tile lists adjusted for host waves and arbitrary
+    // resolutions before anything inspects or raises the program.
+    host_form(&c, &mut native);
     // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
@@ -408,6 +446,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        heap_structures: false,
+        ray_queries: RayQueries::default(),
     })
 }
 
@@ -668,6 +708,16 @@ fn emit_forms(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // Before anything approximate, try leaving out only the skips around
+                // cross-lane code (`sel_skips`), keeping texture-fetch skips intact.
+                if sel_skips::on() {
+                    lower::take_needs();
+                    if let Some((shader, _, _)) = sel_skips::emit(c, native, p, st.traps()) {
+                        lower::take_needs();
+                        return Ok(shader);
+                    }
+                    lower::take_needs();
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
@@ -1231,6 +1281,8 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        heap_structures: l.heap_structures,
+        ray_queries: l.ray_queries,
     };
     Ok((shader, wave_size))
 }

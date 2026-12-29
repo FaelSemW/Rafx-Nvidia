@@ -1062,15 +1062,11 @@ fn apply_retention_policy(p: &Arc<Pending>, world_load: bool, drawn: bool) {
     p.keep_warm.store(true, Ordering::Release);
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`RAFX_SKIP_PIPELINES`). Pre-warmed graphics pipelines
-/// marked `keep_warm` are re-queued even if previously skipped/warmed so their
-/// live host PSO is built before active gameplay.
+/// Hands `p` to the workers unless it is already queued or made. Pre-warmed
+/// graphics pipelines marked `keep_warm` are re-queued even if previously
+/// warmed so their live host PSO is built before active gameplay.
 fn queue(p: &Arc<Pending>) {
-    if p.made.get().is_some()
-        || super::skipped_shader(&p.shaders).is_some()
-        || p.shaders.is_empty()
-    {
+    if p.made.get().is_some() || p.shaders.is_empty() {
         return;
     }
     if p.keep_warm.load(Ordering::Acquire) {
@@ -1513,13 +1509,13 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
+/// (`!bulk_building()`): scales moderately with logical CPUs (2–6 workers),
 /// overrideable via `RAFX_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = (logical / 3).clamp(2, 6);
         let cap = std::env::var("RAFX_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1534,7 +1530,7 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        (logical / 2).clamp(3, 6).max(in_world_worker_cap())
     })
 }
 
@@ -1553,10 +1549,13 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
             queue.done(worker);
             return None;
         }
-        // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
-        // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
-        // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap {
+        // During bulk startup/render-phase load or a large warmup backlog (>512),
+        // allow up to half the logical threads (capped by `steady` and memory) to
+        // drain the queue faster; otherwise keep background queued compiles to `cap`
+        // while letting up to `req_cap` workers drain urgent on-screen requests.
+        let waiting = WAITING.load(Ordering::Relaxed);
+        let warmup_cap = steady.min((cap * 2).max(4));
+        let popped = if bulk_building() || worker < cap || (waiting >= 512 && worker < warmup_cap) {
             queue.pop(worker)
         } else if worker < req_cap {
             queue.pop_requested(worker)

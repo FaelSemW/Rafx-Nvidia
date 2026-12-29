@@ -33,6 +33,13 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Byte offset in the [`SLOT_STRIDES`] buffer of a second table: two dwords per heap slot,
+/// the 40-bit title address of the buffer or structure view there (0: none). Console code
+/// that picks a view at an index it computes and reads only its address out of it, as a
+/// pointer to walk (the shadow-mask trace programs' structures), takes it from here.
+pub const SLOT_ADDRESSES_AT: u32 = SLOT_STRIDES_COUNT * 4;
+/// Total size in bytes of the [`SLOT_STRIDES`] buffer (strides table + title-address table).
+pub const SLOT_STRIDES_BYTES: u32 = SLOT_ADDRESSES_AT + SLOT_STRIDES_COUNT * 8;
 /// Low bits of each [`SLOT_STRIDES`] dword holding the element stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// High bit of a [`SLOT_STRIDES`] dword: typed integer buffer view (`UINT`/`SINT`).
@@ -281,6 +288,47 @@ pub(crate) mod flags {
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
+/// Hardware DXR 1.1 `RayQuery` opcodes (`dx.op.rayQuery_*`, SM 6.5/6.6).
+/// Adapted from `lewisdoesstuff/qfv` (`crates/victory-shader/src/emit/shader.rs`).
+#[allow(dead_code)]
+pub(crate) mod rq_op {
+    pub const ALLOCATE: u32 = 178;
+    pub const TRACE_INLINE: u32 = 179;
+    pub const PROCEED: u32 = 180;
+    pub const ABORT: u32 = 181;
+    pub const COMMIT_NON_OPAQUE_TRIANGLE: u32 = 182;
+    pub const COMMITTED_STATUS: u32 = 184;
+    pub const CANDIDATE_TYPE: u32 = 185;
+    pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
+    pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
+    pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
+    pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
+    pub const CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
+    pub const COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
+    pub const RAY_FLAGS: u32 = 195;
+    pub const WORLD_RAY_ORIGIN: u32 = 196;
+    pub const WORLD_RAY_DIR: u32 = 197;
+    pub const RAY_T_MIN: u32 = 198;
+    pub const CANDIDATE_TRIANGLE_RAY_T: u32 = 199;
+    pub const COMMITTED_RAY_T: u32 = 200;
+    pub const CANDIDATE_INSTANCE_INDEX: u32 = 201;
+    pub const CANDIDATE_INSTANCE_ID: u32 = 202;
+    pub const CANDIDATE_GEOMETRY_INDEX: u32 = 203;
+    pub const CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
+    pub const CANDIDATE_OBJECT_RAY_ORIGIN: u32 = 205;
+    pub const CANDIDATE_OBJECT_RAY_DIR: u32 = 206;
+    pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
+    pub const COMMITTED_INSTANCE_ID: u32 = 208;
+    pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
+    pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
+    pub const COMMITTED_OBJECT_RAY_ORIGIN: u32 = 211;
+    pub const COMMITTED_OBJECT_RAY_DIR: u32 = 212;
+    pub const CANDIDATE_INSTANCE_CONTRIBUTION: u32 = 214;
+    pub const COMMITTED_INSTANCE_CONTRIBUTION: u32 = 215;
+}
+
 pub(crate) struct Types {
     pub void: Ty,
     pub i1: Ty,
@@ -367,6 +415,8 @@ pub(crate) struct Shader {
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
+    /// The lifted traversal queries read structure descriptors from the view heap (`t253` `SHIFT_STRUCTURE`).
+    pub heap_structures: bool,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
     /// A compute shader with this thread-group size.
@@ -458,6 +508,7 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
+            heap_structures: false,
             ordered_views: false,
             threads: None,
             wave_size: None,
@@ -789,6 +840,236 @@ impl Shader {
             props.0
         };
         self.annotate(block, h, props0, props.1)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_guard_on`], for its thread only.
+    pub(crate) static TEST_RAY_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn ray_guard_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAFX_SHADER_RAY_GUARD").is_none_or(|v| v != "0"))
+}
+
+impl Shader {
+    /// Allocates a DXR 1.1 `RayQuery` handle (`dx.op.allocateRayQuery`).
+    pub fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f = self.m.i32(const_ray_flags);
+        let i32t = self.t.i32;
+        self.op(
+            block,
+            "allocateRayQuery",
+            Attr::NoUnwind,
+            i32t,
+            rq_op::ALLOCATE,
+            &[f],
+        )
+    }
+
+    /// Masks out non-finite, negative `-0`, or inverted ray intervals (`TMax < TMin` or
+    /// NaN/Inf origin/direction) before `TraceRayInline` so hardware traversal misses cleanly.
+    pub fn guard_ray(&mut self, block: usize, ray: &mut [V; 8], mask: &mut V) {
+        use super::bitcode::{Bin, Cast, pred};
+        if !ray_guard_on() {
+            return;
+        }
+        let i32t = self.t.i32;
+        let bits = ray.map(|v| self.m.cast(block, Cast::Bitcast, v, i32t));
+        let (inf, no_sign, sign) = (
+            self.m.i32(0x7F80_0000),
+            self.m.i32(0x7FFF_FFFF),
+            self.m.i32(0x8000_0000),
+        );
+        let end = self.m.cmp(block, pred::IULE, bits[7], inf);
+        let below = self.m.cmp(block, pred::IULE, bits[3], bits[7]);
+        let neg_zero = self.m.cmp(block, pred::EQ, bits[3], sign);
+        let nought = self.m.f32(0);
+        ray[3] = self.m.select(block, neg_zero, nought, ray[3]);
+        let start = self.m.bin(block, Bin::Or, below, neg_zero);
+        let mut good = self.m.bin(block, Bin::And, end, start);
+        for k in [0, 1, 2, 4, 5, 6] {
+            let mag = self.m.bin(block, Bin::And, bits[k], no_sign);
+            let finite = self.m.cmp(block, pred::IULT, mag, inf);
+            good = self.m.bin(block, Bin::And, good, finite);
+        }
+        let one = self.m.f32(1.0f32.to_bits());
+        for (k, v) in ray.iter_mut().enumerate() {
+            let fallback = if k == 6 { one } else { nought };
+            *v = self.m.select(block, good, *v, fallback);
+        }
+        let zero = self.m.i32(0);
+        *mask = self.m.select(block, good, *mask, zero);
+    }
+
+    /// Starts an inline ray traversal (`dx.op.rayQuery_TraceRayInline`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ray_query_trace_inline(
+        &mut self,
+        block: usize,
+        rq: V,
+        tlas: V,
+        ray_flags: V,
+        mut instance_mask: V,
+        origin: [V; 3],
+        tmin: V,
+        dir: [V; 3],
+        tmax: V,
+    ) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let mut ray = [origin[0], origin[1], origin[2], tmin, dir[0], dir[1], dir[2], tmax];
+        self.guard_ray(block, &mut ray, &mut instance_mask);
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            rq_op::TRACE_INLINE,
+            &[
+                rq,
+                tlas,
+                ray_flags,
+                instance_mask,
+                ray[0],
+                ray[1],
+                ray[2],
+                ray[3],
+                ray[4],
+                ray[5],
+                ray[6],
+                ray[7],
+            ],
+        );
+    }
+
+    /// Advances an inline ray query (`dx.op.rayQuery_Proceed.i1`); returns `i1`.
+    pub fn ray_query_proceed(&mut self, block: usize, rq: V) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let i1t = self.t.i1;
+        self.op(
+            block,
+            "rayQuery_Proceed.i1",
+            Attr::NoUnwind,
+            i1t,
+            rq_op::PROCEED,
+            &[rq],
+        )
+    }
+
+    /// Aborts traversal (`dx.op.rayQuery_Abort`).
+    pub fn ray_query_abort(&mut self, block: usize, rq: V) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_Abort",
+            Attr::NoUnwind,
+            void,
+            rq_op::ABORT,
+            &[rq],
+        );
+    }
+
+    /// Commits the current non-opaque triangle candidate (`dx.op.rayQuery_CommitNonOpaqueTriangleHit`).
+    pub fn ray_query_commit_non_opaque(&mut self, block: usize, rq: V) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_CommitNonOpaqueTriangleHit",
+            Attr::NoUnwind,
+            void,
+            rq_op::COMMIT_NON_OPAQUE_TRIANGLE,
+            &[rq],
+        );
+    }
+
+    /// Scalar `i32` state getter (`dx.op.rayQuery_StateScalar.i32`).
+    pub fn ray_query_state_i32(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let i32t = self.t.i32;
+        self.op(
+            block,
+            "rayQuery_StateScalar.i32",
+            Attr::ReadOnly,
+            i32t,
+            opcode,
+            &[rq],
+        )
+    }
+
+    /// Scalar `i1` state getter (`dx.op.rayQuery_StateScalar.i1`).
+    pub fn ray_query_state_i1(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let i1t = self.t.i1;
+        self.op(
+            block,
+            "rayQuery_StateScalar.i1",
+            Attr::ReadOnly,
+            i1t,
+            opcode,
+            &[rq],
+        )
+    }
+
+    /// Scalar `f32` state getter (`dx.op.rayQuery_StateScalar.f32`).
+    pub fn ray_query_state_f32(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        self.op(
+            block,
+            "rayQuery_StateScalar.f32",
+            Attr::ReadOnly,
+            f32t,
+            opcode,
+            &[rq],
+        )
+    }
+
+    /// Vector `f32` component state getter (`dx.op.rayQuery_StateVector.f32`).
+    pub fn ray_query_state_vec_f32(&mut self, block: usize, rq: V, opcode: u32, comp: u8) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        let c = self.m.i8(comp);
+        self.op(
+            block,
+            "rayQuery_StateVector.f32",
+            Attr::ReadOnly,
+            f32t,
+            opcode,
+            &[rq, c],
+        )
+    }
+
+    /// Matrix `f32` (3x4) element state getter (`dx.op.rayQuery_StateMatrix.f32`).
+    pub fn ray_query_state_matrix_f32(
+        &mut self,
+        block: usize,
+        rq: V,
+        opcode: u32,
+        row: u8,
+        col: u8,
+    ) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        let r = self.m.i32(u32::from(row));
+        let c = self.m.i8(col);
+        self.op(
+            block,
+            "rayQuery_StateMatrix.f32",
+            Attr::ReadOnly,
+            f32t,
+            opcode,
+            &[rq, r, c],
+        )
     }
 
     /// Stores, in `block`, the loop report's entry of the loop at console
@@ -1453,5 +1734,101 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+}
+
+#[cfg(test)]
+mod ray_guard_tests {
+    use super::*;
+    use crate::emit::bitcode::{Attr, Bin, Term};
+    use crate::emit::lower::int_image_load_tests::dxil_records;
+
+    const RAY: usize = 8;
+
+    fn build_ray_query_shader() -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let e = s.entry;
+        let (i32t, voidt, res) = (s.t.i32, s.t.void, s.t.res_ret);
+        let tlas = s.rtas_handle(crate::emit::sites::SLOT_RTAS);
+        let rays = s.root_srv_handle(1);
+        let out = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let undef = s.m.undef(i32t);
+        let me = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let stride = s.m.i32((4 * RAY) as u32);
+        let base = s.m.bin(e, Bin::Mul, me, stride);
+        let mut ray = Vec::with_capacity(RAY);
+        for half in 0..2u32 {
+            let off = s.m.i32(16 * half);
+            let at = s.m.bin(e, Bin::Add, base, off);
+            let all = s.m.i8(15);
+            let loaded = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[rays, at, undef, all, four],
+            );
+            ray.extend((0..4).map(|k| s.m.extract(e, loaded, k)));
+        }
+        let rq = s.allocate_ray_query(e, 0);
+        let mask = s.m.i32(0xFF);
+        s.ray_query_trace_inline(
+            e,
+            rq,
+            tlas,
+            zero,
+            mask,
+            [ray[0], ray[1], ray[2]],
+            ray[3],
+            [ray[4], ray[5], ray[6]],
+            ray[7],
+        );
+        let _ = s.ray_query_proceed(e, rq);
+        let status = s.ray_query_state_i32(e, rq, rq_op::COMMITTED_STATUS);
+        let mask1 = s.m.i8(1);
+        s.op(
+            e,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            voidt,
+            140,
+            &[out, zero, undef, status, undef, undef, undef, mask1, four],
+        );
+        s.m.terminate(e, Term::Ret);
+        s.finish()
+    }
+
+    fn count_selects_and_cmps(dxil: &[u8]) -> (usize, usize) {
+        let (mut selects, mut cmps) = (0, 0);
+        dxil_records(dxil, |blk, code, _| {
+            if blk != 12 {
+                return;
+            }
+            match code {
+                29 => selects += 1,
+                28 => cmps += 1,
+                _ => {}
+            }
+        });
+        (selects, cmps)
+    }
+
+    #[test]
+    fn ray_guard_is_on_by_default_and_adds_expected_selects() {
+        assert!(ray_guard_on(), "RAFX_SHADER_RAY_GUARD must default to on");
+        TEST_RAY_GUARD.set(Some(false));
+        let off = build_ray_query_shader();
+        TEST_RAY_GUARD.set(Some(true));
+        let on = build_ray_query_shader();
+        TEST_RAY_GUARD.set(None);
+
+        let (sel_off, cmp_off) = count_selects_and_cmps(&off);
+        let (sel_on, cmp_on) = count_selects_and_cmps(&on);
+        assert_eq!(sel_on, sel_off + RAY + 2);
+        assert_eq!(cmp_on, cmp_off + 9);
     }
 }

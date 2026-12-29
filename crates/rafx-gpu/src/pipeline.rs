@@ -60,8 +60,6 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    /// Builds or consumes data in the title's culling chain.
-    cull: bool,
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
@@ -112,7 +110,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: bytes.to_vec(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
@@ -268,6 +265,29 @@ impl Shader {
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let rq = &t.host.ray_queries;
+                    if rq.found != [0, 0] || rq.fallback {
+                        if let Some(why) = &rq.why {
+                            tracing::warn!(
+                                hash = %self.hash,
+                                stage = %self.stage,
+                                found = ?rq.found,
+                                lifted = ?rq.lifted,
+                                fallback = rq.fallback,
+                                why = %why,
+                                "shader ray-query lifting detail"
+                            );
+                        } else {
+                            tracing::info!(
+                                hash = %self.hash,
+                                stage = %self.stage,
+                                found = ?rq.found,
+                                lifted = ?rq.lifted,
+                                fallback = rq.fallback,
+                                "shader ray-query lifting summary"
+                            );
+                        }
+                    }
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -487,7 +507,6 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        cull: false,
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
         translated,
@@ -730,46 +749,7 @@ pub(crate) fn host_counts() -> [u64; 4] {
 #[cfg(feature = "diagnostics")]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-fn parse_skip_hashes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hash| !hash.is_empty())
-        .filter_map(|hash| {
-            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                Some(hash.to_ascii_lowercase())
-            } else {
-                tracing::warn!(
-                    hash,
-                    "RAFX_SKIP_PIPELINES: expects 16-digit shader hashes, this one is ignored"
-                );
-                None
-            }
-        })
-        .collect()
-}
-
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("RAFX_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
-    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
-        return None;
-    }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
-}
-
-pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
-}
-
-/// Counts a draw or dispatch of `this` intentionally skipped or dropped
+/// Counts a draw or dispatch of `this` dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn note_drop(this: This) {
@@ -777,15 +757,11 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(&p.shaders)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| {
-                let why = make::missing(&p.host);
-                if why.as_deref() == Some("being made") {
-                    make::note_dropped(&p.host);
-                }
-                why
-            })
+        let why = make::missing(&p.host);
+        if why.as_deref() == Some("being made") {
+            make::note_dropped(&p.host);
+        }
+        why
     };
     if let Some(why) = why {
         note_why_of(this, why);

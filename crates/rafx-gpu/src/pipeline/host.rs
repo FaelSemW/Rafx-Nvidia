@@ -898,8 +898,10 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| rafx_shader::emit::sites::is_rtas_slot(s))
+                    && !t.heap_structures
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(rafx_shader::emit::sites::listed),
-                heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: !stage_fallback
+                    && (t.heap_structures || crate::shader_replace::heap_structures(&shader.hash)),
                 quad,
                 fallback: stage_fallback,
                 plan: translated.plan(),

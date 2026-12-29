@@ -18,6 +18,8 @@
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
+pub(crate) mod idle_loops;
+
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
@@ -1007,9 +1009,28 @@ pub(crate) fn thread_edges(
 /// early-out: `s_cbranch_execnz` over a far jump to that end ([`early_out_continuation`]).
 /// That one has no mark: the instruction goes, as it did before the marks.
 /// `None` if the program has no such branch.
+/// Block `b` and every block reachable from it.
+fn all_after(p: &Program, b: usize) -> Vec<bool> {
+    let mut inside = vec![false; p.blocks.len()];
+    let mut stack = vec![b];
+    while let Some(x) = stack.pop() {
+        if !std::mem::replace(&mut inside[x], true) {
+            stack.extend(p.blocks[x].exit.successors());
+        }
+    }
+    inside
+}
+
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
+    let loops = idle_loops::Loops::new(p);
     let which = (0..p.blocks.len())
-        .filter_map(|b| Some((b, early_out_continuation(p, b)?)))
+        .filter_map(|b| {
+            let next = early_out_continuation(p, b)?;
+            if (!gone_on() || !is_mark(p, b)) && loops.need(p, b, &all_after(p, next)) {
+                return None;
+            }
+            Some((b, next))
+        })
         .collect();
     strip(p, which)
 }
@@ -1397,6 +1418,38 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    let which = skip_regions_with(p, deep)
+        .into_iter()
+        .map(|(b, next, _)| (b, next))
+        .collect();
+    strip(p, which)
+}
+
+/// Each skip or early-out candidate (`(branch_block, skipped_blocks_mask)`) that
+/// [`without_skips`] may strip, excluding any branch needed by [`idle_loops`].
+pub(crate) fn skip_regions(p: &Program, deep: bool) -> Vec<(usize, Vec<bool>)> {
+    skip_regions_with(p, deep)
+        .into_iter()
+        .map(|(b, _, inside)| (b, inside))
+        .collect()
+}
+
+/// `p` without the skips (`s_cbranch_execz` / far early-out) ending the blocks in `at`.
+pub(crate) fn without_skips_at(p: &Program, at: &[usize]) -> Option<Program> {
+    let which = at
+        .iter()
+        .filter_map(|&b| {
+            let next = early_out_continuation(p, b).or_else(|| match p.blocks.get(b)?.exit {
+                Exit::Branch { not_taken, .. } if is_mark(p, b) => Some(not_taken),
+                _ => None,
+            })?;
+            Some((b, next))
+        })
+        .collect();
+    strip(p, which)
+}
+
+fn skip_regions_with(p: &Program, deep: bool) -> Vec<(usize, usize, Vec<bool>)> {
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -1681,17 +1734,27 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         Some(inside)
     };
-    let which = (0..n)
-        .filter_map(|b| {
-            let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
-                return None;
-            };
-            let skip = || is_mark(p, b) && skipped(b, taken, not_taken).is_some();
-            let next = early_out_continuation(p, b).or_else(|| skip().then_some(not_taken))?;
-            Some((b, next))
-        })
-        .collect();
-    strip(p, which)
+    let loops = idle_loops::Loops::new(p);
+    let mut out = Vec::new();
+    for b in 0..n {
+        let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+            continue;
+        };
+        let (next, inside) = if let Some(next) = early_out_continuation(p, b) {
+            (next, all_after(p, next))
+        } else if is_mark(p, b)
+            && let Some(inside) = skipped(b, taken, not_taken)
+        {
+            (not_taken, inside)
+        } else {
+            continue;
+        };
+        if (!gone_on() || !is_mark(p, b)) && loops.need(p, b, &inside) {
+            continue;
+        }
+        out.push((b, next, inside));
+    }
+    out
 }
 
 /// An `s_cbranch_execz` that [`without_early_outs`] or [`without_skips`] left out: the

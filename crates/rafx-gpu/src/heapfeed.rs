@@ -1575,7 +1575,7 @@ fn writers_done(generation: usize) {
     let mut since = None;
     while busy() {
         spins += 1;
-        if spins < 64 {
+        if spins < 256 {
             std::hint::spin_loop();
         } else {
             since.get_or_insert_with(std::time::Instant::now);

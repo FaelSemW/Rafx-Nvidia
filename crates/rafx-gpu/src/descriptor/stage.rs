@@ -175,6 +175,8 @@ struct Heap {
     next: Apart<AtomicU32>,
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
+    /// The heap's table of element strides and title view addresses (`super::host::write_address`).
+    strides: Option<Arc<super::host::Strides>>,
     /// Slots given back.
     free: Apart<Mutex<Vec<u32>>>,
     /// Of each staging slot, the serial of the set of views of per-frame
@@ -208,6 +210,7 @@ pub(crate) fn use_region(
     base: u32,
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
+    strides: Option<Arc<super::host::Strides>>,
 ) {
     let made = REGION.set(Heap {
         _heap: heap.clone(),
@@ -215,6 +218,7 @@ pub(crate) fn use_region(
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
+        strides,
         free: Apart(Mutex::new(Vec::new())),
         base,
         slots,
@@ -920,6 +924,7 @@ impl Drop for Kept {
         {
             super::host::null_for(&self.view, cpu(heap, self.staged.slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
+            super::host::write_address(heap.strides.as_deref(), heap.base + self.staged.slot, 0);
         }
     }
 }
@@ -1923,6 +1928,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let (resource, resolved) = match super::host::make_resolved(&view, at, if buffer { range } else { None }) {
         Some((resource, shift, resolved)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+            super::host::write_address(
+                heap.strides.as_deref(),
+                heap.base + slot,
+                super::host::view_title_address(&view),
+            );
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
@@ -1934,6 +1944,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+            super::host::write_address(heap.strides.as_deref(), heap.base + slot, 0);
             (None, None)
         }
         None => {
@@ -2159,6 +2170,7 @@ impl Mine {
             return Err(Got::Refused(view));
         };
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+        super::host::write_address(heap.strides.as_deref(), heap.base + slot, range.0);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");

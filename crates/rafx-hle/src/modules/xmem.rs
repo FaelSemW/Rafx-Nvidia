@@ -32,6 +32,9 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+#[path = "xmem_large.rs"]
+pub(crate) mod large;
+
 const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
@@ -53,7 +56,7 @@ const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
-const MEM_WRITE_WATCH: u32 = 0x20_0000;
+pub(super) const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// With `MEM_RELEASE`: joins placeholders that lie side by side (not in
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
@@ -136,21 +139,27 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
-    };
+    let mut at = std::ptr::null_mut();
+    if base.is_null() && constrained && !placeholder && !on_demand {
+        at = large::reserve(size, asked_kind, asked_protect, constrained, &mut parameter);
+    }
+    if at.is_null() {
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        };
+    }
     if base.is_null() {
         tracing::debug!(
             size,
