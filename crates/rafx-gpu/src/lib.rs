@@ -29,6 +29,7 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+pub mod cardlost;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
@@ -85,6 +86,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+mod hairtables;
 mod host;
 mod indirect;
 pub mod list;
@@ -140,6 +142,7 @@ pub use host::{
     alt_enter, ask_display_mode, display_mode_status, on_every_report, on_failure, on_frame_thread,
     on_report, on_window_input, window_input,
 };
+pub use stall::notices_from;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`rafx-hle` xmem): `f`, a call

@@ -200,6 +200,20 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// Whether the card's own memory use is past its target, asked of the driver
+/// now: `None` without a device or figures. Takes no lock of ours and creates
+/// no device.
+pub(crate) fn full_now() -> Option<bool> {
+    let [system, used] = crate::host::card_memory_now()?;
+    let asked = ASKED.load(Relaxed);
+    let figures = Figures {
+        budget: if asked == 0 { system } else { system.min(asked) },
+        system,
+        used,
+    };
+    (figures.budget > 0).then_some(figures.used > figures.target())
+}
+
 /// The texture detail the player asked for (`rafx_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is

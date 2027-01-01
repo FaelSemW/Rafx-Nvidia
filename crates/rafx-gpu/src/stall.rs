@@ -18,6 +18,10 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
+mod patience;
+
+pub(crate) use patience::{MOST_S, Patience, memory_full};
+
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
@@ -91,16 +95,20 @@ struct Slot {
     counts: [AtomicU64; 2],
 }
 
-static SLOT: [Slot; SLOTS] = [const {
-    Slot {
-        thread: AtomicU32::new(0),
-        what: AtomicU32::new(0),
-        arg: AtomicU64::new(0),
-        since: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        counts: [const { AtomicU64::new(0) }; 2],
+impl Slot {
+    const fn free() -> Self {
+        Self {
+            thread: AtomicU32::new(0),
+            what: AtomicU32::new(0),
+            arg: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            counts: [const { AtomicU64::new(0) }; 2],
+        }
     }
-}; SLOTS];
+}
+
+static SLOT: [Slot; SLOTS] = [const { Slot::free() }; SLOTS];
 
 /// The process's clock in milliseconds ([`now_ms`]) as the thread that
 /// watches for stalls last read it (every 100 ms): what a note stores,
@@ -247,6 +255,7 @@ fn after_s() -> u64 {
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    start_writer();
     if after_s() == 0 {
         return;
     }
@@ -261,6 +270,9 @@ pub(crate) fn start() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                if let Some(text) = NOTICES.get().and_then(|take| take()) {
+                    later(move || tracing::warn!("{text}"));
+                }
                 if let Some((said, s, dump)) = clock.step(crate::frame::current(), elapsed_ms(), counts(), after_s()) {
                     let frame = clock.frame;
                     if said >= 1 {
@@ -333,9 +345,43 @@ impl StallClock {
 /// [`stacks_with`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
+/// What has something to log now and then ([`notices_from`]).
+static NOTICES: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Has the stall thread ask `take` for something to log at each look, ten
+/// times a second: for code that runs where it may not log itself.
+pub fn notices_from(take: fn() -> Option<String>) {
+    let _ = NOTICES.set(take);
+}
+
 /// Keeps `dump` for [`stacks`].
 pub(crate) fn stacks_with(dump: fn()) {
     let _ = STACKS.set(dump);
+}
+
+type Write = Box<dyn FnOnce() + Send>;
+
+const WRITES: usize = 64;
+static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Write>> = std::sync::OnceLock::new();
+
+/// Runs `write` on a background logging thread so waiting/watchdog threads do
+/// not block on slow stdout/disk writes.
+pub(crate) fn later(write: impl FnOnce() + Send + 'static) {
+    if let Some(writer) = WRITER.get() {
+        let _ = writer.try_send(Box::new(write));
+    } else {
+        write();
+    }
+}
+
+pub(crate) fn start_writer() {
+    let _ = WRITER.get_or_init(|| {
+        let (send, writes) = std::sync::mpsc::sync_channel::<Write>(WRITES);
+        let _ = std::thread::Builder::new()
+            .name("rafx-stall-log".into())
+            .spawn(move || writes.into_iter().for_each(|write| write()));
+        send
+    });
 }
 
 /// Every thread's stack, once per run: where each thread waits during a

@@ -550,7 +550,7 @@ pub(crate) fn record_from(
         crate::barriers::record_textures(l, &[src_to_srv]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(pipeline);
+        crate::pipeline::host::turns::ours(|| l.SetPipelineState(pipeline));
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const params).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(GROUP_DIM), height.div_ceil(GROUP_DIM), 1);

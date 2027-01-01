@@ -227,6 +227,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drain_snapshots(&self.words);
         self.words.clear();
         self.last_ref = 0;
         let refs = std::mem::take(&mut self.refs);
@@ -630,6 +631,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            drain_snapshots(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -1090,6 +1094,23 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+/// Hair colour-table copy with source bytes snapshotted on the recording thread (#4932).
+const COPY_TEXTURE_SNAPSHOT: u64 = after(22);
+
+struct HairCopySnapshot(Box<[u8]>);
+
+fn drain_snapshots(words: &[u64]) {
+    let mut i = 0;
+    while i < words.len() {
+        let (op, len) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+        let next = (i + 1 + len).min(words.len());
+        if op == COPY_TEXTURE_SNAPSHOT && next > i + 1 {
+            // SAFETY: each `COPY_TEXTURE_SNAPSHOT` word stream entry owns one boxed snapshot.
+            unsafe { drop(Box::from_raw(words[i + 1] as *mut HairCopySnapshot)) };
+        }
+        i = next;
+    }
+}
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -1406,6 +1427,45 @@ extern "system" fn clear_dsv(
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
 }
+#[allow(clippy::too_many_arguments)]
+fn encode_copy_texture_snapshot(
+    f: &mut Front,
+    bytes: Box<[u8]>,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+) {
+    let boxed = !source_box.is_null();
+    let ptr = Box::into_raw(Box::new(HairCopySnapshot(bytes))) as u64;
+    f.put_with(
+        COPY_TEXTURE_SNAPSHOT,
+        &[ptr, u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
+        &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+    );
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_copy_texture_snapshot(
+    w: &[u64],
+) -> (Box<HairCopySnapshot>, *const CopyLocation, u32, u32, u32, *const CopyLocation, *const [u32; 6]) {
+    // SAFETY: `encode_copy_texture_snapshot` records each owned snapshot once.
+    let snapshot = unsafe { Box::from_raw(w[0] as *mut HairCopySnapshot) };
+    let step = size_of::<CopyLocation>().div_ceil(8);
+    let boxed = (w[2] >> 32) as usize;
+    (
+        snapshot,
+        at_or(w, 3),
+        w[1] as u32,
+        (w[1] >> 32) as u32,
+        w[2] as u32,
+        at_or(w, 3 + step),
+        at(w, 3 + 2 * step, boxed),
+    )
+}
+
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -1419,17 +1479,29 @@ extern "system" fn copy_texture_region(
         return;
     }
     let f = front(this);
-    // SAFETY: checked non-null; the title passes copy locations.
-    unsafe {
+    if f.closed || f.recording.is_none() {
+        return;
+    }
+    // SAFETY: checked non-null; title passes live copy locations.
+    let snapshot = unsafe {
         f.retain((*dst).resource);
         f.retain((*src).resource);
-    }
+        super::snapshot_hair_footprint(&*dst, &*src)
+    };
     let boxed = !source_box.is_null();
-    f.put_with(
-        COPY_TEXTURE,
-        &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
-        &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
-    );
+    match snapshot {
+        super::HairSnapshot::Captured(bytes) => {
+            encode_copy_texture_snapshot(f, bytes, dst, x, y, z, src, source_box);
+        }
+        super::HairSnapshot::NotApplicable => {
+            f.put_with(
+                COPY_TEXTURE,
+                &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
+                &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+            );
+        }
+        super::HairSnapshot::Unavailable => {}
+    }
 }
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
@@ -1470,6 +1542,22 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
             if back.host.is_some() && !skip {
                 back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
+            }
+            continue;
+        }
+        if op == COPY_TEXTURE_SNAPSHOT {
+            let (snapshot, dst, x, y, z, src, source_box) = decode_copy_texture_snapshot(w);
+            if !skip {
+                super::copy_texture_region_snapshot(
+                    list,
+                    dst,
+                    x,
+                    y,
+                    z,
+                    src,
+                    source_box,
+                    Some(&snapshot.0),
+                );
             }
             continue;
         }

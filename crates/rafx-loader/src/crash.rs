@@ -347,9 +347,22 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-    // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+    let fault = unsafe { &*(*info).ExceptionRecord };
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::script_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // an instruction of the console's CPU this one lacks: emulated, the title goes on
+    if fault.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -498,6 +511,49 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if let Some(counts) = crate::script_guard::counts() {
+        line(format!("  {counts}"));
+    }
+    if let Some(read) = crate::script_report::empty_read(record, context) {
+        use std::fmt::Write;
+        let mut msg = String::from("  script");
+        let _ = match read.script {
+            Some((id, at)) => write!(msg, " {id:#010x} at {at:#x}, stack"),
+            None => write!(msg, " unknown, stack"),
+        };
+        for slot in read.stack {
+            let _ = match slot {
+                Some(value) => write!(msg, " {value:#x}"),
+                None => write!(msg, " unreadable"),
+            };
+        }
+        line(msg);
+        if let Some((kind, slot, args)) = read.method {
+            line(format!(
+                "  script called method {kind:#x} slot {slot}, {args} arguments, on no object"
+            ));
+        }
+        if read.callers[0].is_some() {
+            let mut msg = String::from("  script called from");
+            for (id, at) in read.callers.into_iter().flatten() {
+                let _ = write!(msg, " {id:#010x} at {at:#x},");
+            }
+            line(msg.trim_end_matches(',').to_owned());
+        }
+        if let Some(code) = read.code {
+            let mut msg = String::from("  script code up to there: ");
+            for byte in code {
+                let _ = write!(msg, "{byte:02x}");
+            }
+            line(msg);
+        }
+        if let Some((waiting, ms)) = read.backlog {
+            let more = if waiting >= 16 { " or more" } else { "" };
+            line(format!(
+                "  storage reads queued in the title: {waiting}{more}, oldest for {ms} ms"
+            ));
+        }
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists

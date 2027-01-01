@@ -52,19 +52,71 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// Two tile-classification compute shaders whose console wave64 spans multiple
+/// decal/particle records: on Wave32 hosts, replacing `s_cselect_b32 s8/s4, 1, 0`
+/// with `s_mov_b32 s8/s4, 0` forces the per-lane multi-record path so bullet holes,
+/// blood decals, and burning objects cannot draw tiles from a neighbor object.
+/// Adapted from Bedrock (`crates/larp-shader/src/emit/by_hash.rs`, GPL-3.0-or-later).
+const TILE_PER_PIXEL: &[Code] = &[
+    Code {
+        len: 2688,
+        fnv: 0x35ae_c75c_453d_118b,
+        from: 0x93c,
+        to: 0x940,
+        every_host: false,
+        words: &[0xBE88_0380], // s_mov_b32 s8, 0 (was s_cselect_b32 s8, 1, 0)
+    },
+    Code {
+        len: 768,
+        fnv: 0xe912_9e71_94fa_7de5,
+        from: 0x1ac,
+        to: 0x1b0,
+        every_host: false,
+        words: &[0xBE84_0380], // s_mov_b32 s4, 0 (was s_cselect_b32 s4, 1, 0)
+    },
+];
+
+/// Whether [`TILE_PER_PIXEL`] applies: on 32-lane wave hosts unless
+/// `RAFX_TILE_PER_PIXEL=0` (or `off`).
+pub fn tile_per_pixel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_uses_wave32()
+        && *ON.get_or_init(|| {
+            tile_per_pixel_asked(std::env::var("RAFX_TILE_PER_PIXEL").ok().as_deref())
+        })
+}
+
+fn tile_per_pixel_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("off")
+    })
+}
+
+fn tile_per_pixel_rules(
+    len: usize,
+    fnv: u64,
+    enabled: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    TILE_PER_PIXEL
+        .iter()
+        .filter(move |r| r.len == len && r.fnv == fnv && enabled())
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`] and [`TILE_PER_PIXEL`] for a program's GFX10 code as
+/// stored, on this host, in order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .chain(tile_per_pixel_rules(len, fnv, tile_per_pixel))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -332,6 +384,15 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array
+/// (face + 8 * slice) while the title binds a cube array view (`PandaChanMan#1221`).
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RAFX_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -353,6 +414,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_array_sample: Option<usize>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -373,6 +436,7 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (RAFX_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -402,6 +466,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            cube_array_sample: None,
             uint_buffer: None,
         }) };
 }
@@ -548,7 +613,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, cube_array_sample, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -572,6 +637,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if let Some(off) = cube_array_sample {
+            f.u64(10);
+            f.usize(off);
         }
         any = true;
     }
@@ -681,7 +750,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -694,6 +763,7 @@ mod loops_open_tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
@@ -717,6 +787,15 @@ mod loops_open_tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    #[test]
+    fn cube_arrays_cover_only_the_six_lamp_profile_programs() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, off) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array_sample, cube_arrays_on().then_some(off));
+            assert_eq!(lowering_of(h ^ 1).cube_array_sample, None);
+        }
     }
 }
 
@@ -742,6 +821,80 @@ mod tiled_shadow_tests {
                   0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tile_per_pixel_tests {
+    use super::super::lower::{TEST_HOST_WAVE32, with_lane_pairs};
+    use super::*;
+
+    type Site = (usize, u64, usize, u32, &'static str, &'static str);
+
+    const SITES: [Site; 2] = [
+        (2688, 0x35ae_c75c_453d_118b, 0x93c, 0x8508_8081, "s_cselect_b32 s8, 1, 0", "s_mov_b32 s8, 0"),
+        (768, 0xe912_9e71_94fa_7de5, 0x1ac, 0x8504_8081, "s_cselect_b32 s4, 1, 0", "s_mov_b32 s4, 0"),
+    ];
+
+    fn disasm(word: u32) -> String {
+        let mut bytes = word.to_le_bytes().to_vec();
+        bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        assert_eq!(insts.len(), 2);
+        insts[0].text(true)
+    }
+
+    #[test]
+    fn only_the_two_tile_shaders_replace_cselect_with_zero_on_wave32() {
+        assert_eq!(TILE_PER_PIXEL.len(), SITES.len());
+        for (len, fnv, at, title, was, now) in SITES {
+            assert_eq!(disasm(title), was);
+            let mut code = vec![0x5a; len];
+            code[at..at + 4].copy_from_slice(&title.to_le_bytes());
+            let before = code.clone();
+
+            let off_rules: Vec<_> = tile_per_pixel_rules(len, fnv, || false).collect();
+            assert!(off_rules.is_empty());
+
+            let on_rules: Vec<_> = tile_per_pixel_rules(len, fnv, || true).collect();
+            assert_eq!(on_rules.len(), 1);
+            for rule in on_rules {
+                for (dst, &word) in (rule.from..rule.to).step_by(4).zip(rule.words) {
+                    code[dst..dst + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            let patched = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+            assert_eq!(disasm(patched), now);
+            code[at..at + 4].copy_from_slice(&title.to_le_bytes());
+            assert_eq!(code, before);
+            assert!(tile_per_pixel_rules(len, fnv ^ 1, || true).next().is_none());
+            assert!(tile_per_pixel_rules(len + 4, fnv, || true).next().is_none());
+        }
+    }
+
+    #[test]
+    fn zero_or_off_disables_tile_per_pixel() {
+        for off in ["0", " 0 ", "off", " OFF"] {
+            assert!(!tile_per_pixel_asked(Some(off)));
+        }
+        for on in [None, Some(""), Some("1"), Some("on")] {
+            assert!(tile_per_pixel_asked(on));
+        }
+    }
+
+    #[test]
+    fn wave64_and_lane_pairs_keep_title_words() {
+        let asked = tile_per_pixel_asked(std::env::var("RAFX_TILE_PER_PIXEL").ok().as_deref());
+        for (len, fnv, ..) in SITES {
+            let fake = vec![0u8; len];
+            assert_eq!(fake.len(), len);
+            let old = TEST_HOST_WAVE32.replace(Some(true));
+            assert_eq!(tile_per_pixel(), asked);
+            assert_eq!(with_lane_pairs(|| tile_per_pixel_rules(len, fnv, tile_per_pixel).count()), 0);
+            TEST_HOST_WAVE32.set(Some(false));
+            assert_eq!(tile_per_pixel_rules(len, fnv, tile_per_pixel).count(), 0);
+            TEST_HOST_WAVE32.set(old);
         }
     }
 }

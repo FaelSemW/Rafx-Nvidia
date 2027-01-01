@@ -1077,6 +1077,34 @@ pub(crate) fn submitting_now() -> String {
     )
 }
 
+/// What the submitting thread is doing now (a phase number of [`SUBMITTING`]),
+/// and for how many milliseconds.
+pub(crate) fn submitting_phase() -> (u64, u64) {
+    let [phase, _, since] = SUBMITTING.each_ref().map(|v| v.load(Ordering::Relaxed));
+    (phase, now_us().saturating_sub(since) / 1000)
+}
+
+/// Whether the card has not finished all that its queues were sent, by their
+/// fences. Takes no lock and creates no device.
+pub(crate) fn card_behind() -> bool {
+    let Some(host) = HOST.get().and_then(|h| h.as_ref()) else {
+        return false;
+    };
+    let [graphics, compute] = &host.fences;
+    let [graphics_sent, compute_sent] = &host.signalled;
+    [(graphics, graphics_sent), (compute, compute_sent), (&host.copy_fence, &host.copy_sent)]
+        .into_iter()
+        // SAFETY: plain queries of our fences (a removed device's read `u64::MAX`).
+        .any(|(fence, sent)| unsafe { fence.GetCompletedValue() } < sent.load(Ordering::Relaxed))
+}
+
+/// The budget and the use of the card's own memory, asked of the driver now:
+/// `None` without a device, and none is made for it.
+pub(crate) fn card_memory_now() -> Option<[u64; 2]> {
+    let [[budget, used, ..], _] = HOST.get()?.as_ref()?.video_memory_groups()?;
+    Some([budget, used])
+}
+
 /// Fault reporting may run inside submission or on the thread that owns
 /// the lock. Take only owned data and never wait for a writer or poison.
 fn try_snapshot<T, U>(lock: &Mutex<T>, copy: impl FnOnce(&T) -> U) -> Option<U> {
@@ -1617,6 +1645,10 @@ fn finish_failure(host: Option<&Host>, (mut text, removed): (String, bool)) -> !
     if removed {
         log_removal_context();
     }
+    let stuck = text.contains("stopped answering") || text.contains("never finished");
+    if (removed || stuck) && crate::cardlost::leave() {
+        text.push_str("; next run records hardware DRED once (gpu-lost.txt)");
+    }
     if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1661,10 +1693,11 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
@@ -2460,7 +2493,7 @@ fn record_plane_pass(
     unsafe {
         list.SetDescriptorHeaps(&[Some(views.clone())]);
         list.SetGraphicsRootSignature(&root);
-        list.SetPipelineState(&pipeline);
+        crate::pipeline::host::turns::ours(|| list.SetPipelineState(&pipeline));
         list.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
@@ -2682,7 +2715,10 @@ fn parse_dred_mode(value: Option<&std::ffi::OsStr>) -> (bool, bool) {
 
 fn dred_mode() -> (bool, bool) {
     static MODE: OnceLock<(bool, bool)> = OnceLock::new();
-    *MODE.get_or_init(|| parse_dred_mode(std::env::var_os("RAFX_D3D12_DRED").as_deref()))
+    *MODE.get_or_init(|| {
+        let val = std::env::var_os("RAFX_D3D12_DRED").or_else(crate::cardlost::details);
+        parse_dred_mode(val.as_deref())
+    })
 }
 
 pub(crate) fn dred_on() -> bool {
@@ -7391,7 +7427,7 @@ impl Host {
                     dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
                 list.SetComputeRootSignature(&scatter.root);
-                list.SetPipelineState(&scatter.pso);
+                crate::pipeline::host::turns::ours(|| list.SetPipelineState(&scatter.pso));
                 list.SetComputeRootShaderResourceView(1, entries_va);
                 list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
                 let mut entry = 0;
@@ -8488,7 +8524,7 @@ impl Host {
                         // pieces and flags those whose hash is another.
                         if !hash_bound {
                             list.SetComputeRootSignature(&work.root);
-                            list.SetPipelineState(&work.pso);
+                            crate::pipeline::host::turns::ours(|| list.SetPipelineState(&work.pso));
                             list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                             hash_bound = true;
                         }
@@ -8641,7 +8677,7 @@ impl Host {
                         },
                     }]);
                     list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
+                    crate::pipeline::host::turns::ours(|| list.SetPipelineState(&work.pso));
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
@@ -8670,7 +8706,7 @@ impl Host {
                             },
                         }]);
                         list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
+                        crate::pipeline::host::turns::ours(|| list.SetPipelineState(&inflight.pso));
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
@@ -12190,6 +12226,11 @@ impl HostList {
             .map(|(c, _)| (c.buffer.clone(), (dst - c.data) as u64))
     }
 
+    /// Copies `len` bytes immediately on the recording thread into staging memory.
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        fill_at_recording(dst, src, len);
+    }
+
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     /// (Or at the list's close, on the recording thread, for a table's
@@ -13328,6 +13369,16 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+    drop(read);
+}
+
+#[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     let _zone = rafx_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
@@ -14226,6 +14277,7 @@ impl Meter {
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::pipeline::host::turns::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -14236,6 +14288,7 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        crate::pipeline::host::binds_line(frames);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -15911,6 +15964,13 @@ unsafe impl Send for Windowed {}
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 /// Packed swapchain dimensions `(width << 32) | height` for borderless aspect fitting.
 static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the swap chain's current `(width, height)` if created.
+pub(crate) fn swapchain_size() -> Option<(u32, u32)> {
+    let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    (w > 0 && h > 0).then_some((w, h))
+}
 /// Full-monitor black backdrop window behind a letterboxed borderless game window.
 static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

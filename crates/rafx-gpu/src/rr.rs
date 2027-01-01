@@ -313,7 +313,8 @@ impl View {
         if !(rotation_rows && no_translation && transposed) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
+        // Row 3 holds `-eye` origin relative to camera axes in row-vector form.
+        let position = [-w(48), -w(49), -w(50)];
         if !position.iter().all(|p| p.is_finite()) {
             return None;
         }
@@ -667,9 +668,9 @@ mod tests {
         }
         words[16] = 1.0f32.to_bits();
         words[21] = 1.0f32.to_bits();
-        words[48] = pos[0].to_bits();
-        words[49] = pos[1].to_bits();
-        words[50] = pos[2].to_bits();
+        words[48] = (-pos[0]).to_bits();
+        words[49] = (-pos[1]).to_bits();
+        words[50] = (-pos[2]).to_bits();
 
         let view = View::of_constants(&words).expect("valid camera constants");
         let p = [pos[0], pos[1], pos[2], 1.0f32];

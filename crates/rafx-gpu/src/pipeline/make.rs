@@ -738,22 +738,22 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("rafx-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let mut patience = crate::stall::Patience::new();
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
-                {
+                let waiting_pipelines = WAITING.load(Ordering::Relaxed) != 0
+                    || IN_WAIT.load(Ordering::Relaxed) != 0
+                    || AT_PHASES.load(Ordering::Relaxed);
+                let overloaded = at != 0 && patience.look();
+                if at != 0 && (waiting_pipelines || overloaded || feeds_always()) {
                     // SAFETY: the heartbeat of this build of the title
                     // (`rafx_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
+                    if !fed && (waiting_pipelines || feeds_always()) {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");

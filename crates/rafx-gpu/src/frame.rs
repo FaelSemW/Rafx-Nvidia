@@ -16,10 +16,13 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+mod darkcap;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -290,13 +293,30 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    let interval = clock_interval();
+    let generating = kind == FLIP && crate::dlssfg::is_generating();
+    let now = Instant::now();
+    let dark = kind == FLIP
+        && !generating
+        && darkcap::hold(&mut wait, interval, limit, now);
+    let spent_dark = if kind == FLIP && wait <= limit && limit >= interval && !wait.is_zero() {
+        now.checked_add(wait)
+            .map(crate::draw::dark::until)
+            .unwrap_or(Duration::ZERO)
+    } else {
+        Duration::ZERO
+    };
+    let rest_wait = wait.saturating_sub(spent_dark);
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         sleep_then_spin(limit);
         TIMEOUT
     } else {
-        sleep_then_spin(wait);
+        sleep_then_spin(rest_wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if dark {
+            darkcap::released(Instant::now());
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]

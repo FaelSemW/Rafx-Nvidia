@@ -311,6 +311,23 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Shader-visible view heaps whose host heap is already materialized, by title heap pointer.
+/// Callers with `crate::draw`'s picks locked stay safe because `Drop for Heap` removes from
+/// `SHADER_HEAPS` before taking that picks lock in `crate::draw::forget_heap`.
+pub(crate) fn made_view_heaps() -> Vec<usize> {
+    SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(_, _, at)| at)
+        .filter(|&at| {
+            // SAFETY: registered heaps remain valid while in `SHADER_HEAPS`.
+            let heap = unsafe { &*(at as *const Heap) };
+            !heap.samplers() && heap.host.get().is_some_and(Option::is_some)
+        })
+        .collect()
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {

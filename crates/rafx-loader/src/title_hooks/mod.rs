@@ -13,6 +13,7 @@ pub mod plan;
 mod ctx_clear;
 pub mod fixes;
 mod insertq;
+mod phase_order;
 mod shared_table_race;
 mod stream_late;
 pub mod vram_budget;
@@ -47,6 +48,7 @@ pub const HOOKS: &[&Hook] = &[
     &stream_late::HOOK,
     &ctx_clear::HOOK,
     &insertq::HOOK,
+    &phase_order::HOOK,
     &vram_budget::HOOK,
     &fixes::mixer_lock::HOOK,
     &fixes::comp_null::HOOK,
@@ -54,6 +56,7 @@ pub const HOOKS: &[&Hook] = &[
     &fixes::reflect_free::HOOK,
     &fixes::range_lock::HOOK,
     &fixes::element_pool::HOOK,
+    &fixes::highlight_masks::HOOK,
     &shared_table_race::HOOK,
 ];
 

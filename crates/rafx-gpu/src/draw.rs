@@ -8,7 +8,11 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) mod dark;
+pub(crate) mod longpass;
+mod water;
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rafx_shader::{ResourceType, RootType, UsedResource};
 
@@ -1945,6 +1949,72 @@ pub(crate) fn drawn() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
 }
 
+struct WorldDraws {
+    last: AtomicU64,
+    since_ms: AtomicU64,
+    epoch: std::sync::OnceLock<std::time::Instant>,
+}
+
+impl WorldDraws {
+    const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            since_ms: AtomicU64::new(0),
+            epoch: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn presented(&self, drawn_total: u64) -> bool {
+        let frame_draws = drawn_total.saturating_sub(self.last.swap(drawn_total, Ordering::Relaxed));
+        let world = frame_draws >= 500;
+        if world != (self.since_ms.load(Ordering::Relaxed) != 0) {
+            let stamp = if world {
+                self.epoch.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+            } else {
+                0
+            };
+            self.since_ms.store(stamp, Ordering::Release);
+        }
+        world
+    }
+
+    fn gone(&self, drawn_fn: impl FnOnce() -> u64) -> bool {
+        self.epoch.get().is_some()
+            && self.since_ms.load(Ordering::Acquire) == 0
+            && drawn_fn().saturating_sub(self.last.load(Ordering::Relaxed)) < 500
+    }
+}
+
+static WORLD: WorldDraws = WorldDraws::new();
+
+pub(crate) fn presented(drawn_total: u64) -> bool {
+    dark::presented();
+    WORLD.presented(drawn_total)
+}
+
+/// Whether the world was already shown and the current frame draws none (black/loading screen).
+pub(crate) fn world_gone() -> bool {
+    WORLD.gone(drawn)
+}
+
+struct HeapPassGate {
+    completed: AtomicU64,
+    in_flight: AtomicUsize,
+    lock: std::sync::Mutex<()>,
+}
+
+impl HeapPassGate {
+    const fn new() -> Self {
+        Self {
+            completed: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            lock: std::sync::Mutex::new(()),
+        }
+    }
+}
+
+static HEAP_PASS: HeapPassGate = HeapPassGate::new();
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -3607,6 +3677,19 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// Records the two hair colour table textures bound by `CS_ResolveToGBufferTiled_0..7` (#4932).
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -3879,9 +3962,10 @@ impl State {
                 self.noted_pipelines.clear();
                 self.kept_unk.clear();
             }
+            let next_pso = p.pso.as_raw() as usize;
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            p.first_bind.run(next_pso, || unsafe { l.SetPipelineState(&p.pso) });
+            self.host_pipeline = next_pso;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
             }
@@ -4390,27 +4474,38 @@ impl State {
         // requests are recorded so concurrent list recorders on the same frame
         // never skip the pass before refreshes are queued (rafx #5504).
         struct HeapPass<'a> {
-            completed: &'a AtomicU64,
+            gate: &'a HeapPassGate,
             stamp: u64,
             _lock: std::sync::MutexGuard<'a, ()>,
         }
         impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+            fn begin(gate: &'a HeapPassGate, frame: u64) -> Option<Self> {
                 let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
+                if gate.completed.load(Ordering::Acquire) >= stamp {
                     return None;
                 }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+                let guard = gate.lock.lock().unwrap_or_else(|e| e.into_inner());
+                if gate.completed.load(Ordering::Relaxed) >= stamp {
+                    return None;
+                }
+                gate.in_flight.fetch_add(1, Ordering::AcqRel);
+                Some(Self {
+                    gate,
+                    stamp,
+                    _lock: guard,
+                })
             }
             fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
+                self.gate.completed.store(self.stamp, Ordering::Release);
             }
         }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        impl Drop for HeapPass<'_> {
+            fn drop(&mut self) {
+                self.gate.in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let Some(pass) = HeapPass::begin(&HEAP_PASS, frame) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -4438,6 +4533,12 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        let first_pass = picks.passes == 0;
+        let copies_lost = changes.is_none();
+        let releases_lost = entries.is_none();
+        let all_flags = u32::from(first_pass) * longpass::FIRST
+            | u32::from(copies_lost) * longpass::COPIES
+            | u32::from(releases_lost) * longpass::RELEASES;
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -4617,11 +4718,13 @@ impl State {
                 }
             }
         }
+        let elapsed_us = started.elapsed().as_micros() as u64;
         pass.finish();
+        longpass::ended(elapsed_us, slots.len(), all_flags);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        HEAP_BUFFER_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -4822,6 +4925,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if p.hair_resolve {
+            self.note_hair_tables();
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4847,6 +4953,7 @@ impl State {
             })
         });
         list.bump_indirect_epoch();
+        crate::barriers::before_exposure_sums(list, p.exposure_sums);
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -7711,11 +7818,20 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && p.hair_resolve {
+            self.note_hair_tables();
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
         };
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.water_arguments(p, arguments, len, args.span())
+        } else {
+            None
+        };
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
@@ -7738,7 +7854,8 @@ impl State {
         };
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
@@ -7853,6 +7970,9 @@ impl State {
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
+        }
+        if exec_kind == DISPATCH {
+            crate::barriers::before_exposure_sums(list, p.exposure_sums);
         }
         list.note_gpu_work();
         #[cfg(feature = "diagnostics")]

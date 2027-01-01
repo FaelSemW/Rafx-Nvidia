@@ -4,6 +4,7 @@
 //! GPL-3.0-or-later).
 
 use super::{Attr, Bin, Cast, Lower, V};
+use crate::emit::by_hash;
 use crate::resource::Source;
 
 #[cfg(test)]
@@ -48,11 +49,32 @@ fn all_constant_samplers(src: &Source) -> Option<Vec<[u32; 4]>> {
     any.then_some(words)
 }
 
+/// Pixel shaders that point-sample normalized coordinates on exact texel edges
+/// without `TRUNC_COORD`: `0x056b_9027_e853_597d` (full-screen 8-bit depth-compare
+/// mask for reflections/decals) and `0xf987_c560_98b9_faff` (`PS_DownsampleColorAndCoC`).
+const PIXEL_POINT_ROUND: [u64; 2] = [0x056b_9027_e853_597d, 0xf987_c560_98b9_faff];
+
+fn allows_stage_and_hash(pixel: bool, mesh: bool, compute: bool, hash: u64) -> bool {
+    if !on() {
+        return false;
+    }
+    if pixel {
+        PIXEL_POINT_ROUND.contains(&hash)
+    } else {
+        !mesh && compute
+    }
+}
+
 impl Lower<'_> {
     /// Whether the sample through sampler `src` is one whose coordinates [`Lower::round_point`]
     /// moves.
     pub(super) fn rounds_points(&self, src: &Source) -> bool {
-        if !on() || self.s.pixel || self.s.mesh.is_some() || self.s.threads.is_none() {
+        if !allows_stage_and_hash(
+            self.s.pixel,
+            self.s.mesh.is_some(),
+            self.s.threads.is_some(),
+            by_hash::current_hash(),
+        ) {
             return false;
         }
         all_constant_samplers(src).is_some_and(|words| words.iter().all(rounds))
@@ -87,5 +109,41 @@ impl Lower<'_> {
             }
             *x = self.s.m.bin(c, Bin::Add, *x, by);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_point_round_matches_only_listed_pixel_hashes() {
+        TEST_ON.set(Some(true));
+        for hash in PIXEL_POINT_ROUND {
+            let _entered = by_hash::enter_hash(hash);
+            assert!(allows_stage_and_hash(
+                true,
+                false,
+                false,
+                by_hash::current_hash()
+            ));
+        }
+        for other in [0, 0x1234_5678_9abc_def0] {
+            let _entered = by_hash::enter_hash(other);
+            assert!(!allows_stage_and_hash(
+                true,
+                false,
+                false,
+                by_hash::current_hash()
+            ));
+        }
+        assert!(allows_stage_and_hash(false, false, true, 0));
+        assert!(!allows_stage_and_hash(false, true, true, 0));
+        assert!(!allows_stage_and_hash(false, false, false, 0));
+
+        TEST_ON.set(Some(false));
+        assert!(!allows_stage_and_hash(true, false, false, PIXEL_POINT_ROUND[0]));
+        assert!(!allows_stage_and_hash(false, false, true, 0));
+        TEST_ON.set(None);
     }
 }

@@ -91,7 +91,7 @@ pub(crate) struct HostHeap {
     buffers: Mutex<std::collections::BTreeSet<u32>>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<std::collections::BTreeSet<u32>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -1431,6 +1431,33 @@ impl HostHeap {
         std::mem::take(&mut *changed).into_iter().collect()
     }
 
+    /// Drains up to `most` pending buffer-view change slots from `from` upward
+    /// in aligned 64-slot blocks (`crate::draw::dark`).
+    pub(crate) fn buffer_changes_from(&self, from: u32, most: usize, out: &mut Vec<u32>) {
+        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+        while out.len() < most {
+            let Some(&first) = changed.range(from..).next() else {
+                return;
+            };
+            let group: Vec<u32> = changed.range(first..=(first | 63)).copied().collect();
+            for slot in group {
+                changed.remove(&slot);
+                out.push(slot);
+            }
+        }
+    }
+
+    /// Count of changed buffer-view slots currently queued for the heap pass.
+    pub(crate) fn buffer_changes_waiting(&self) -> u64 {
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    }
+
+    /// Re-queues `slots` so the next heap pass or dark pre-warm inspects them again.
+    pub(crate) fn name_again(&self, slots: impl IntoIterator<Item = u32>) {
+        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+        changed.extend(slots);
+    }
+
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
@@ -1787,6 +1814,20 @@ impl HostHeap {
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
+    }
+
+    /// Mirrors `index` for a draw/pre-warm and reports whether `made_ready` changed.
+    pub(crate) fn mirror_and_noted(&self, index: u32, handle: u64) -> (Option<View>, bool) {
+        let before = self
+            .made_ready
+            .get(index as usize)
+            .map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire));
+        let view = self.mirror(index, handle, true);
+        let after = self
+            .made_ready
+            .get(index as usize)
+            .map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire));
+        (view, before != after)
     }
 
     /// Makes host slot `index` from the record the title has at `handle`

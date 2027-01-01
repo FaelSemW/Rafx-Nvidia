@@ -308,5 +308,9 @@ mod on {
             take(&REFUSED)
         );
         store::report();
+        let inflate = super::super::inflate_cache::line();
+        if !inflate.is_empty() {
+            tracing::debug!("{inflate}");
+        }
     }
 }

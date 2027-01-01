@@ -5,10 +5,14 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+mod d16_bias;
+pub(crate) mod turns;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rafx_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -25,6 +29,7 @@ pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
     rasterizer: D3D12_RASTERIZER_DESC,
+    depth_bias: d16_bias::TitleBias,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
@@ -69,6 +74,7 @@ impl Default for GraphicsState {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            depth_bias: d16_bias::TitleBias::default(),
             depth: D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -185,7 +191,10 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.bias_read();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -248,6 +257,7 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format_read(f);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -728,13 +738,159 @@ impl Stage {
     }
 }
 
+fn cycles_per_us() -> u64 {
+    static RATE: OnceLock<u64> = OnceLock::new();
+    *RATE.get_or_init(|| {
+        // SAFETY: `rdtsc` is present on all x86-64 hosts supported by RAFx.
+        let ticks = || unsafe { std::arch::x86_64::_rdtsc() };
+        let (from, clock) = (ticks(), std::time::Instant::now());
+        while clock.elapsed().as_micros() < 2000 {
+            std::hint::spin_loop();
+        }
+        (ticks().wrapping_sub(from) / (clock.elapsed().as_micros().max(1) as u64)).max(1)
+    })
+}
+
+/// Serializes `SetPipelineState` binds per PSO and (via [`turns`]) across
+/// cold/rested binds so concurrent driver PSO compilation or installation cannot
+/// race inside `nvwgf2umx.dll` (`0xC0000409`).
+///
+/// Cache-line aligned so bind-turn writes never false-share with the immutable
+/// PSO/root/stage fields read on every draw.
+#[derive(Default)]
+#[repr(align(64))]
+pub(crate) struct FirstBind {
+    turn: Mutex<()>,
+    done: AtomicBool,
+    since: AtomicU32,
+    last: AtomicU64,
+}
+
+static MET: AtomicU64 = AtomicU64::new(0);
+
+/// Logs global and per-PSO bind serialization statistics over the completed window.
+pub(crate) fn binds_line(frames: f64) {
+    turns::line(frames);
+    let met = MET.swap(0, Ordering::Relaxed);
+    if met != 0 {
+        tracing::info!(
+            "binds of a pipeline that waited on another thread binding the same PSO (RAFX_PSO_TURNS), per frame: {:.3}",
+            met as f64 / frames,
+        );
+    }
+}
+
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+#[cfg(test)]
+impl FirstBind {
+    fn done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+}
+
+fn first_bind_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("RAFX_PSO_FIRST_BIND_LOCK"))
+}
+
+fn per_pso_turns_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("RAFX_PSO_TURNS"))
+}
+
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` for the host PSO keyed by `key`, serializing cold, rested,
+    /// or concurrent first binds safely.
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        if turns::on() && !turns::settled(&self.since) {
+            if let Some(pause) = turns::pause() {
+                return self.in_turn(|| self.after_a_pause(pause, bind));
+            }
+            let result = turns::alone(bind);
+            if !self.done.load(Ordering::Relaxed) {
+                self.done.store(true, Ordering::Release);
+            }
+            return result;
+        }
+        if per_pso_turns_enabled() {
+            self.in_turn(bind)
+        } else {
+            self.run_if(first_bind_lock_enabled, key, bind)
+        }
+    }
+
+    #[inline]
+    fn after_a_pause<R>(&self, pause: u64, bind: impl FnOnce() -> R) -> R {
+        let result = if turns::rested(self.last.load(Ordering::Relaxed), turns::now(), pause) {
+            turns::alone(bind)
+        } else {
+            bind()
+        };
+        self.last.store(turns::now(), Ordering::Relaxed);
+        result
+    }
+
+    #[inline]
+    fn in_turn<R>(&self, bind: impl FnOnce() -> R) -> R {
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                MET.fetch_add(1, Ordering::Relaxed);
+                self.turn.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        let result = bind();
+        self.done.store(true, Ordering::Release);
+        result
+    }
+
+    #[inline]
+    fn run_if<R>(&self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R) -> R {
+        if self.done.load(Ordering::Acquire) || !enabled() {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.done.store(true, Ordering::Release);
+        result
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// `ComputeSceneHistogramDepthWeightedCS` (`214cae4f6e1ef745`), which sums
+    /// the auto-exposure histogram right after a clear with no title barrier
+    /// between the two (`crate::barriers::before_exposure_sums`).
+    pub(crate) exposure_sums: bool,
+    /// `CS_TemporalResolve2_Water` (`9a33a94e28209a2f`), full-res water reflection resolve.
+    pub(crate) water_resolve: bool,
+    /// `CS_ResolveToGBufferTiled_0..7` hair resolve colour table snapshotting (#4932).
+    pub(crate) hair_resolve: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Serializes cold/rested/same-PSO binds across threads (`turns` + `FirstBind`).
+    pub(crate) first_bind: FirstBind,
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`rafxcity/rafx#4234`).
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
@@ -1164,11 +1320,24 @@ impl HostPipeline {
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let exposure_sums = bound
+                .first()
+                .is_some_and(|stage| stage.shader.hash == "214cae4f6e1ef745");
+            let water_resolve = bound
+                .first()
+                .is_some_and(|stage| stage.shader.hash.eq_ignore_ascii_case("9a33a94e28209a2f"));
+            let hair_resolve = bound
+                .first()
+                .is_some_and(|stage| crate::hairtables::resolves(stage.shader.hash.as_str()));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                exposure_sums,
+                water_resolve,
+                hair_resolve,
                 pso,
                 root,
+                first_bind: FirstBind::default(),
                 pso_unk,
                 root_unk,
                 stages: bound,
@@ -1248,8 +1417,12 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                exposure_sums: false,
+                water_resolve: false,
+                hair_resolve: false,
                 pso,
                 root,
+                first_bind: FirstBind::default(),
                 pso_unk,
                 root_unk,
                 stages: bound,
@@ -1406,8 +1579,12 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            exposure_sums: false,
+            water_resolve: false,
+            hair_resolve: false,
             pso,
             root,
+            first_bind: FirstBind::default(),
             pso_unk,
             root_unk,
             stages: bound,
@@ -2215,5 +2392,91 @@ mod tests {
         let after_null_layout = state.describe().to_owned();
         assert_ne!(after_null_layout, after_unknown);
         assert_eq!(after_null_layout, state.describe_legacy());
+    }
+
+    #[test]
+    fn first_binds_of_one_pso_never_overlap_and_later_binds_skip_the_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::mpsc::channel;
+        let key = 0x7ff0_1234_5670;
+        let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+        let (first, finished) = (&FirstBind::default(), &AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (entered, is_in) = channel();
+            let (let_go, go) = channel::<()>();
+            scope.spawn(move || {
+                first.run_if(|| true, key, || {
+                    entered.send(()).unwrap();
+                    go.recv().unwrap();
+                    finished.store(true, SeqCst);
+                });
+            });
+            is_in.recv().unwrap();
+            assert!(stripe.try_lock().is_err(), "first bind held its stripe");
+            assert!(!first.done(), "done before returning");
+            let (asked, asking) = channel();
+            let others: Vec<_> = (0..7)
+                .map(|_| {
+                    let asked = asked.clone();
+                    scope.spawn(move || {
+                        let enabled = || {
+                            asked.send(()).unwrap();
+                            true
+                        };
+                        first.run_if(enabled, key, || finished.load(SeqCst))
+                    })
+                })
+                .collect();
+            for _ in &others {
+                asking.recv().unwrap();
+            }
+            let_go.send(()).unwrap();
+            for other in others {
+                assert!(other.join().unwrap(), "bind ran concurrently with first bind");
+            }
+        });
+        assert!(first.done());
+        let _held = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(first.run_if(|| unreachable!(), key, || 7), 7);
+    }
+
+    #[test]
+    fn binds_of_one_pso_take_turns_and_those_of_another_do_not_wait() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (one, other) = (&FirstBind::default(), &FirstBind::default());
+        let (inside, most) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        one.in_turn(|| {
+                            most.fetch_max(inside.fetch_add(1, SeqCst) + 1, SeqCst);
+                            std::thread::yield_now();
+                            inside.fetch_sub(1, SeqCst);
+                        });
+                    }
+                });
+            }
+        });
+        assert_eq!(most.load(SeqCst), 1);
+        assert!(one.done());
+        assert_eq!(one.in_turn(|| other.in_turn(|| 7)), 7);
+        let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            other.in_turn(|| panic!("intended test panic"))
+        }));
+        assert!(fell.is_err());
+        assert_eq!(other.in_turn(|| 8), 8);
+        assert_eq!((size_of::<FirstBind>(), align_of::<FirstBind>()), (64, 64));
+    }
+
+    #[test]
+    fn first_bind_with_lock_disabled_skips_stripe_and_done() {
+        let key = 0x7ff0_1234_5670;
+        let first = FirstBind::default();
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(first.run_if(|| false, key, || 7), 7);
+        assert!(!first.done());
     }
 }

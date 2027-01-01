@@ -89,16 +89,26 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod discards;
+pub(crate) use discards::{Pooled, zeros_enabled as discard_zeros_enabled};
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
+const SYNC_SPLIT: u32 = 0x8000_0000;
+const SYNC_DRAW: u32 = 0x2;
 pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -684,6 +694,8 @@ pub(crate) struct Read {
     /// Diagnostic entries waiting to be counted after host lookups finish.
     #[cfg(feature = "diagnostics")]
     entries: Vec<(Global, Option<usize>)>,
+    /// Shared alias-pool textures discarded or newly touched in this call.
+    zeros: discards::Zeros,
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -701,6 +713,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.zeros.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -825,6 +838,51 @@ fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) 
     (emit_global, copy)
 }
 
+fn has_split(g: Global) -> bool {
+    g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+}
+
+fn expand_sync(s: u32) -> u32 {
+    let mut bits = s;
+    if s & SYNC_DRAW != 0 {
+        bits |= SYNC_INDEX_INPUT
+            | SYNC_VERTEX_SHADING
+            | SYNC_PIXEL_SHADING
+            | SYNC_DEPTH_STENCIL
+            | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+    }
+    bits
+}
+
+fn sync_covers(a: u32, b: u32) -> bool {
+    a & SYNC_ALL != 0 || expand_sync(a) & expand_sync(b) == expand_sync(b)
+}
+
+fn access_covers(a: u32, b: u32) -> bool {
+    a == b
+        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && b != ACCESS_COMMON && a & b == b)
+}
+
+fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
+    if a[1] == 0 || b[1] == 0 {
+        return a[1] != b[1] || a[0] == ALL_SUBRESOURCES || b[0] == ALL_SUBRESOURCES || a[0] == b[0];
+    }
+    let valid = |r: [u32; 6]| {
+        [0, 2, 4]
+            .into_iter()
+            .all(|i| r[i + 1] != 0 && r[i].checked_add(r[i + 1]).is_some())
+    };
+    !valid(a)
+        || !valid(b)
+        || [0, 2, 4]
+            .into_iter()
+            .all(|i| a[i] < b[i] + b[i + 1] && b[i] < a[i] + a[i + 1])
+}
+
 /// Deduplicates exact duplicate `Global` barriers in place and collapses the
 /// slice to `[FULL]` when `FULL` is already present.
 fn dedup_globals(kept: &mut Vec<Global>) {
@@ -919,6 +977,9 @@ impl Read {
             if let Some(into_twin) = copy {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
+        }
+        if let Some(pooled) = self.copies[at].pooled() {
+            self.zeros.note(pooled, self.textures.len(), r.layout, r.flags);
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
@@ -1053,6 +1114,11 @@ pub(crate) enum Wait {
     /// Before the byte dump's copies (`RAFX_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
+    /// Before `ComputeSceneHistogramDepthWeightedCS` (`214cae4f6e1ef745`): the
+    /// title clears the auto-exposure histogram right before this dispatch
+    /// without a barrier between the two, so overlapping PC execution clears
+    /// counted bins and drives exposure to pure white (`RAFX_EXPOSURE_WAIT=0` to disable).
+    ExposureSums,
 }
 
 impl Wait {
@@ -1076,6 +1142,10 @@ impl Wait {
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::ExposureSums => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
         }
     }
 
@@ -1086,6 +1156,7 @@ impl Wait {
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
+            Wait::ExposureSums => "before the exposure's sums",
         }
     }
 
@@ -1096,6 +1167,7 @@ impl Wait {
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
+            Wait::ExposureSums => stats::SITE_EXPOSURE_SUMS,
         }
     }
 }
@@ -1151,6 +1223,16 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.note_gpu_barrier_work();
     list.bump_indirect_epoch();
     record(&list.list7, &[wait.global()], &[]);
+}
+
+/// Right before a compute dispatch (`dispatch` or `execute_indirect`): orders
+/// `ComputeSceneHistogramDepthWeightedCS` (`214cae4f6e1ef745`) after the
+/// preceding histogram clear so automatic exposure cannot run away to white.
+pub(crate) fn before_exposure_sums(list: &HostList, exposure_sums: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if exposure_sums && *ON.get_or_init(|| crate::enabled_by_default("RAFX_EXPOSURE_WAIT")) {
+        wait(list, Wait::ExposureSums);
+    }
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -1366,6 +1448,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         dedup_globals(&mut read.kept);
+        discards::prepare(read, list.compute);
+        let zeros = discards::choose(read, list.compute);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1397,13 +1481,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() {
+            if read.twins.is_empty() && !zeros {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            record(&list.list7, &read.kept, &read.textures);
+            if zeros {
+                discards::give(list, read);
+            } else {
+                record(&list.list7, &read.kept, &read.textures);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1774,7 +1862,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_EXPOSURE_SUMS: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -1953,7 +2042,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} before exposure sums; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -1963,6 +2052,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_EXPOSURE_SUMS],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2159,5 +2249,37 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn exposure_wait_orders_compute_uav_writes_on_direct_and_compute_lists() {
+        let g = Wait::ExposureSums.global();
+        assert_eq!(g.sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(g.access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
+        assert_eq!(sanitize_compute_global(&g), g);
+    }
+
+    #[test]
+    fn compute_dispatches_check_exposure_wait_right_before_execution() {
+        let draw = include_str!("draw.rs").replace("\r\n", "\n");
+        for (name, needle, command) in [
+            (
+                "fn dispatch(",
+                "\n        crate::barriers::before_exposure_sums(list, p.exposure_sums);\n",
+                "list.list.Dispatch(",
+            ),
+            (
+                "fn execute_indirect(",
+                "crate::barriers::before_exposure_sums(list, p.exposure_sums);",
+                "list.list.ExecuteIndirect(",
+            ),
+        ] {
+            let (_, tail) = draw.split_once(name).unwrap();
+            let (before, after) = tail.split_once(needle).unwrap_or_else(|| panic!("{name} missing exposure wait"));
+            let before_fn = before.split_once("\n    pub(crate) fn ").map_or(before, |(b, _)| b);
+            assert!(!before_fn.contains(command), "{name} dispatches before asking exposure wait");
+            let in_fn = after.split_once("\n    pub(crate) fn ").map_or(after, |(a, _)| a);
+            assert!(in_fn.contains(command));
+        }
     }
 }

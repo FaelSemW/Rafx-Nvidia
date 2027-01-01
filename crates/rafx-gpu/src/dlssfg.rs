@@ -1981,11 +1981,13 @@ fn pacer() {
     }
 }
 
+pub(crate) fn is_generating() -> bool {
+    running().is_some() || generated_each() > 0 || crate::xefg::is_generating()
+}
+
 /// Emits G5 frame-generation integrity counters at `INFO` in all build profiles.
 pub(crate) fn g5_report() {
-    let fg_active = running().is_some()
-        || generated_each() > 0
-        || crate::xefg::is_generating();
+    let fg_active = is_generating();
     let raw = crate::host::raw_presented_frames();
     if !fg_active {
         tracing::info!(

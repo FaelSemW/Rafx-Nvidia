@@ -231,6 +231,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     if !crate::cardmem::share_pool() {
         return None;
     }
+    if exclude_hdr(desc) {
+        return None;
+    }
     let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
@@ -370,6 +373,32 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
+    let common_bytes = |a: &One, b: &One| -> u64 {
+        let mut total = 0u64;
+        for &(pa, a0, a1) in &a.spans {
+            for &(pb, b0, b1) in &b.spans {
+                if pa == pb && a1.min(b1) > a0.max(b0) {
+                    total += (a1.min(b1) - a0.max(b0)) as u64;
+                }
+            }
+        }
+        total
+    };
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if shares[i][j]
+                && is_shoreline_float_pair(&ones[i].desc, &ones[j].desc)
+                && incompatible_float_alias(
+                    (&ones[i].desc, ones[i].bytes),
+                    (&ones[j].desc, ones[j].bytes),
+                    common_bytes(&ones[i], &ones[j]),
+                )
+            {
+                shares[i][j] = false;
+                shares[j][i] = false;
+            }
+        }
+    }
     // Issue #215 / rafxcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
@@ -402,7 +431,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if !limit_overlap {
             return u64::MAX;
         }
-        allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
+        let (a, b) = (&ones[i], &ones[j]);
+        let shared = common[i][j];
+        if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), shared) {
+            return 0;
+        }
+        allowed_overlap(shared, a.bytes, a.size, b.bytes, b.size)
     };
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
@@ -587,6 +621,66 @@ fn alias_overlap_limit() -> bool {
     })
 }
 
+/// Formats/flags excluded from the alias pool when discard zeroes active targets.
+///
+/// Leaving `DXGI_FORMAT_R16G16B16A16_FLOAT` (10) on a zero-clearing pool clears
+/// targets the title reads again on frames without intervening writes (such as
+/// the pause menu's 3D character page), causing black frames (QFV `da7e299`).
+fn exclude_hdr_for(format: i32, explicit: Option<bool>, discard_zeros: bool) -> bool {
+    const DXGI_FORMAT_R16G16B16A16_FLOAT_RAW: i32 = 10;
+    format == DXGI_FORMAT_R16G16B16A16_FLOAT_RAW && explicit.unwrap_or(discard_zeros)
+}
+
+fn exclude_hdr(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT {
+        return false;
+    }
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("RAFX_ALIAS_EXCLUDE_HDR").ok().map(|v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off"))
+        })
+    });
+    exclude_hdr_for(desc.Format.0, explicit, crate::barriers::discard_zeros_enabled())
+}
+
+/// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
+/// R11G11B10_FLOAT RT+UAV pair (Bedrock PR #443, issues #295 / #322).
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags
+            == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// Shoreline writes an RGBA32F UAV and samples it after aliasing a packed-float
+/// render target over part of its pages; partial host overlap leaves blue fringes (#322).
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
+}
+
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
 /// console bytes, scaled to the smaller of each member's host size fraction.
 fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
@@ -598,7 +692,7 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::allowed_overlap;
+    use super::{allowed_overlap, exclude_hdr_for, incompatible_float_alias};
 
     #[test]
     fn allowed_overlap_scales_common_console_bytes_to_host_size() {
@@ -608,5 +702,40 @@ mod overlap_tests {
         assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
         // Full overlap caps at the smaller member's host size.
         assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn hdr_rgba16f_stays_off_pool_when_discard_zeros_active() {
+        assert!(exclude_hdr_for(10, None, true));
+        assert!(!exclude_hdr_for(10, None, false));
+        assert!(!exclude_hdr_for(10, Some(false), true));
+        assert!(exclude_hdr_for(10, Some(true), false));
+        assert!(!exclude_hdr_for(26, None, true));
+    }
+
+    #[test]
+    fn shoreline_float_views_cannot_share_a_partial_allocation() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let full = 4 << 20;
+        let part = 960 << 10;
+        assert!(incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
     }
 }

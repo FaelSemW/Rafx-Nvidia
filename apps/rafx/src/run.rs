@@ -76,6 +76,7 @@ pub fn run(
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     rafx_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    rafx_gpu::cardlost::begin_run(temp.with_file_name("gpu-lost.txt"));
     rafx_hle::modules::files::mount_at('T', &temp);
     rafx_hle::runtime::set_title(rafx_hle::runtime::Title { storage, ..title });
     rafx_hle::console::set(match console {
@@ -246,6 +247,22 @@ pub fn run(
     rafx_hle::settings::load(rafx_hle::runtime::title().settings_file());
     rafx_loader::report_crashes();
     rafx_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    rafx_loader::report_script_faults(&hash, image.base(), || None);
+    if !crate::sites::env_on("RAFX_PARACHUTE_GUARD") {
+        tracing::info!("parachute mission guard: off (RAFX_PARACHUTE_GUARD)");
+    } else if rafx_loader::enable_parachute_guard(&hash, image.base()) {
+        tracing::info!("parachute mission guard: armed");
+    } else {
+        tracing::info!("parachute mission guard: none, this is not the title it knows");
+    }
+    rafx_gpu::notices_from(rafx_loader::script_guard_notice);
+    if !crate::sites::env_on("RAFX_SCRIPT_GUARD") {
+        tracing::info!("script guard: off (RAFX_SCRIPT_GUARD)");
+    } else if rafx_loader::enable_script_guard(&hash, image.base(), rafx_gpu::frame::current) {
+        tracing::info!("script guard: armed");
+    } else {
+        tracing::info!("script guard: none, this is not the title it knows");
+    }
     rafx_hle::modules::kernel::report_host_aborts();
     rafx_hle::modules::kernel::save_pipelines_on_console_close();
     rafx_hle::runtime::use_console_timers();
@@ -301,6 +318,11 @@ pub fn run(
             image.info().size_of_image as usize,
             &hash,
         );
+        crate::guards::install(&hash, image.base());
+        crate::photo_flash::install(&hash, image.base(), image.info().size_of_image as usize)
+            .map_err(anyhow::Error::msg)?;
+        crate::cull_area::install(&hash, image.base(), image.info().size_of_image as usize)
+            .map_err(anyhow::Error::msg)?;
         rafx_loader::frame_rate::apply_asked(
             image.base(),
             image.info().size_of_image as usize,

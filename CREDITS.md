@@ -8,6 +8,14 @@ The graphics-heap twin, the 256-byte constant buffers and the conditional flag s
 
 The name Rafx was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/user/Virtual_Spare_3037/).
 
+## Upstream & Fork Ports (GPL-3.0-or-later)
+
+Additional parity, visual fidelity, CPU scheduling, and stability improvements in this fork incorporate work ported from:
+
+- **[sanzaru-js/Bedrock](https://github.com/sanzaru-js/Bedrock)**: Series S & visual parity passes (including shoreline HDR heap alias handling, `CS_TemporalResolve2_Water` full-resolution indirect dispatch via `Nerr/larp-nerr` / `PoolBoyVI`, `CUBE_ARRAYS` lamp-profile image-array lowering via `PandaChanMan`, `hairtables` CS_ResolveHairTables snapshot copy, `draw::dark` / `draw::longpass` pre-warming, `frame::darkcap` loading-screen cap, and `cardlost` post-crash hardware DRED activation).
+- **[lewisdoesstuff/qfv](https://github.com/lewisdoesstuff/qfv)**: Series S `highlight_masks` output-resolution masks (`Aspect12`), `phase_order` render-phase priority ordering (`ka1qux/clancy-larp`), `dstorage::inflate_cache` (`DKSus17/Suspect`) and `ring_fifo` polled-status DirectStorage scheduling (`VODKA` / `LarpCity`), `poolheap` HDR alias exclusion under discard-zeros, Win10 `0xC00` root-signature DXBC resealing, and `G6` default parity (`OWN` upscaler / Ray Reconstruction view alignment).
+- Community contributors & forks referenced across these ports: **Aspect12**, **DKSus17**, **ka1qux**, **Nerr**, **PandaChanMan**, **PengVIn**, **PoolBoyVI**, **Sov87**, **Tequila**, **VODKA**, and **DILIH** (`GPL-3.0-or-later`).
+
 - 0x4e454f
 - 0xkn0wh3r3
 - 101Leafy

@@ -28,12 +28,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use rafx_formats::bcpack::{self, Tables};
 use rafx_gpu::mips::Destination;
 
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -175,10 +176,9 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray::new(capacity as usize, ring_fifo()),
     );
     put(out, array)
 }
@@ -269,6 +269,11 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+fn next_file_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 struct File {
     file: std::fs::File,
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
@@ -278,6 +283,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Unique per-open generation for [`inflate_cache`] invalidation on drop.
+    generation: u64,
 }
 
 impl File {
@@ -287,6 +294,7 @@ impl File {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id,
+            generation: next_file_generation(),
         }
     }
 
@@ -314,6 +322,12 @@ impl File {
     }
 }
 
+impl Drop for File {
+    fn drop(&mut self) {
+        inflate_cache::purge_generation(self.generation);
+    }
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
@@ -329,6 +343,65 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// When [`ring_fifo`] is active: low bit `1` while enqueued-not-polled;
+    /// cleared to an even `turn()` timestamp on first poll while still `E_PENDING`.
+    asked: Box<[AtomicU64]>,
+}
+
+impl StatusArray {
+    fn new(capacity: usize, track_asked: bool) -> Self {
+        Self {
+            entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
+            asked: if track_asked {
+                (0..capacity).map(|_| AtomicU64::new(0)).collect()
+            } else {
+                Box::default()
+            },
+        }
+    }
+
+    fn turn() -> u64 {
+        static TURN: AtomicU64 = AtomicU64::new(2);
+        TURN.fetch_add(2, Ordering::Relaxed)
+    }
+
+    fn enqueued(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else {
+            return false;
+        };
+        if let Some(asked) = self.asked.get(index) {
+            asked.store(Self::turn() | 1, Ordering::Release);
+        }
+        entry.store(E_PENDING, Ordering::Release);
+        true
+    }
+
+    fn note_asked(&self, index: usize, seen: u64) {
+        if seen & 1 != 0
+            && let Some(asked) = self.asked.get(index)
+        {
+            let _ = asked.compare_exchange(seen, Self::turn(), Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    fn result(&self, index: usize) -> HRESULT {
+        let Some(entry) = self.entries.get(index) else {
+            return E_INVALIDARG;
+        };
+        let seen = self.asked.get(index).map(|a| a.load(Ordering::Acquire));
+        let result = entry.load(Ordering::Acquire);
+        if result == E_PENDING
+            && let Some(seen) = seen
+        {
+            self.note_asked(index, seen);
+        }
+        result
+    }
+
+    fn asked_at(&self, index: usize) -> Option<u64> {
+        let v = self.asked.get(index)?.load(Ordering::Acquire);
+        (v != 0 && v & 1 == 0).then_some(v)
+    }
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -337,10 +410,7 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    unsafe { &*this }.state.result(index as usize)
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -384,11 +454,28 @@ struct Scheduler {
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 4] = [1000, 100, 10, 1];
+/// Real-time priority class (`priority == 2`).
+const REALTIME: usize = 3;
+/// Maximum real-time reads in a row that may jump ahead of the oldest ring
+/// slot because the title is actively polling their status entry
+/// ([`Lanes::asked_for`]).
+const MAX_ASKED_FOR: usize = 3;
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+
+/// `RAFX_DSTORAGE_RING_FIFO` (on by default; `=0` off): schedules real-time
+/// queues (`priority == 2`) in submission order (`seq`) instead of round-robin
+/// by bytes started (`lane.clock`), while letting status entries the title has
+/// polled jump ahead (up to [`MAX_ASKED_FOR`] in a row).
+fn ring_fifo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RAFX_DSTORAGE_RING_FIFO").map_or(true, |v| v.trim() != "0")
+    })
+}
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -415,6 +502,10 @@ struct Lanes {
     clock: [u64; 4],
     now: u64,
     lane_now: [u64; 4],
+    /// [`ring_fifo`] state: whether real-time queues drain FIFO by `seq`, and
+    /// how many polled-ahead reads ran consecutively.
+    ring_fifo: bool,
+    ahead: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -519,6 +610,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
+                    ring_fifo: ring_fifo(),
+                    ahead: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -628,9 +721,30 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// The real-time lane other than `oldest` whose pending status entry the
+    /// title is actively polling (earliest poll first), provided its next read
+    /// fits in staging and precedes that status entry.
+    fn asked_for(&self, oldest: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let &(seq, ref request, _, _) = l.reads.front()?;
+                let &(until, ref status) = l.statuses.front()?;
+                let waits = l.class == REALTIME
+                    && id != oldest
+                    && seq < until
+                    && fits(staging_bytes(request));
+                waits.then(|| status.asked().map(|t| (t, id))).flatten()
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any). If the winning lane's
+    /// its lane that has started the fewest bytes (or for real-time lanes under
+    /// [`ring_fifo`], the oldest submitted read, or up to [`MAX_ASKED_FOR`]
+    /// times in a row a read the title is actively polling), if the staging
+    /// buffer has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
@@ -650,7 +764,15 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let ring_fifo = self.ring_fifo;
+        let key = |l: &Lane, seq: u64| {
+            let started = if ring_fifo && l.class == REALTIME {
+                0
+            } else {
+                l.clock
+            };
+            (clock[l.class], l.class, started, seq)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -663,10 +785,20 @@ impl Lanes {
             .min_by_key(|&(k, _, _, _)| k)?;
 
         let id = if fits(winner_staging) {
+            let mut waited = false;
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
+                waited = true;
             }
-            winner_id
+            if ring_fifo && self.lanes.get(&winner_id)?.class == REALTIME {
+                let first = (!waited && self.ahead < MAX_ASKED_FOR)
+                    .then(|| self.asked_for(winner_id, fits))
+                    .flatten();
+                self.ahead = if first.is_some() { self.ahead + 1 } else { 0 };
+                first.unwrap_or(winner_id)
+            } else {
+                winner_id
+            }
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -1023,6 +1155,11 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    fn asked(&self) -> Option<u64> {
+        // SAFETY: we hold a reference; the index was checked when enqueued.
+        unsafe { &*self.array }.state.asked_at(self.index as usize)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1038,14 +1175,13 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    if !state.enqueued(index as usize) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
+    }
     add_ref_instance(array);
     queue(
         this,
@@ -1235,11 +1371,41 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
+    // Fast path: file-source zlib-only hit in the bounded in-memory inflate
+    // cache skips both the file read and libdeflate decompression.
+    let cache_key = if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
+        && inflate_cache::qualifies(request.source_size, request.destination_size)
+    {
+        file_generation(request).map(|generation| inflate_cache::Key {
+            generation,
+            offset: request.offset,
+            source_size: request.source_size,
+            dest_size: request.destination_size,
+            tag: 0,
+        })
+    } else {
+        None
+    };
+    if let Some(key) = cache_key
+        && let Some(cached) = stats::timed(Phase::Store, || inflate_cache::get(&key))
+    {
+        let n = cached.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&cached[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Stored);
+    }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            if let Some(key) = cache_key {
+                inflate_cache::insert(key, &out[..n]);
+            }
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1256,6 +1422,20 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// The cache's generation key for a request's file (none for memory sources).
+fn file_generation(request: &Request) -> Option<u64> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: a file object we created; `QueuedRequest` keeps it open until
+    // the request completes.
+    Some(
+        unsafe { &*request.source.cast::<Instance<File>>() }
+            .state
+            .generation,
+    )
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1567,7 +1747,151 @@ mod queue_tests {
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
+            ring_fifo: false,
+            ahead: 0,
         }
+    }
+
+    fn adler32(bytes: &[u8]) -> u32 {
+        const MOD: u32 = 65521;
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in bytes {
+            s1 = (s1 + u32::from(b)) % MOD;
+            s2 = (s2 + s1) % MOD;
+        }
+        (s2 << 16) | s1
+    }
+
+    fn uncompressed_zlib(plain: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(plain.len()).expect("test slice fits in one stored block");
+        let nlen = !len;
+        let mut out = Vec::with_capacity(11 + plain.len());
+        out.extend_from_slice(&[0x78, 0x01, 0x01]);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(plain);
+        out.extend_from_slice(&adler32(plain).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn ring_fifo_drains_oldest_realtime_lane_first_and_honors_polled_status() {
+        let mut l = test_lanes(STAGING);
+        l.ring_fifo = true;
+        l.lanes.insert(0, Lane::new(2, 64));
+        l.lanes.insert(1, Lane::new(2, 64));
+        l.lanes.insert(2, Lane::new(2, 64));
+
+        for _ in 0..4 {
+            push_read(&mut l, 0, 4096);
+        }
+        for _ in 0..2 {
+            push_read(&mut l, 1, 4096);
+        }
+
+        let array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray::new(1, true),
+        )
+        .cast::<Instance<StatusArray>>();
+        for _ in 0..4 {
+            l.lanes
+                .get_mut(&2)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Read(QueuedRequest::new(test_req(4096, ZLIB)), None));
+        }
+        add_ref_instance(array);
+        l.lanes
+            .get_mut(&2)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(Status {
+                array,
+                index: 0,
+                submitted: Stamp::now(),
+            }));
+        // SAFETY: an array we created.
+        assert!(unsafe { &(*array).state }.enqueued(0));
+        l.submit(2);
+
+        // Oldest submitted real-time lane (0) runs first.
+        let j0 = l.start().unwrap();
+        assert_eq!(j0.lane, 0);
+        l.finish(&j0, Ok(()));
+
+        // Polling slot 2's status marks it active (`asked`), letting up to MAX_ASKED_FOR jump ahead.
+        assert_eq!(status_result(array.cast(), 0), E_PENDING);
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            let job = l.start().unwrap();
+            order.push(job.lane);
+            l.finish(&job, Ok(()));
+        }
+        assert_eq!(order, vec![2, 2, 2, 0, 2]);
+        let mut tail = Vec::new();
+        while let Some(job) = l.start() {
+            tail.push(job.lane);
+            l.finish(&job, Ok(()));
+        }
+        assert_eq!(tail, vec![0, 0, 1, 1]);
+        release(array);
+    }
+
+    #[test]
+    fn inflate_cache_serves_repeated_file_zlib_reads_and_purges_on_close() {
+        let dir = std::env::temp_dir().join(format!("rafx-dstorage-cache-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.bin");
+        let plain: Vec<u8> = (0..4096).map(|i| (i * 37 + 11) as u8).collect();
+        let packed = uncompressed_zlib(&plain);
+        std::fs::write(&path, &packed).unwrap();
+
+        let opened = std::fs::File::open(&path).unwrap();
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new(opened, None),
+        )
+        .cast::<Instance<File>>();
+        // SAFETY: we own `file`.
+        let generation = unsafe { &*file }.state.generation;
+        let key = inflate_cache::Key {
+            generation,
+            offset: 0,
+            source_size: packed.len() as u32,
+            dest_size: plain.len() as u32,
+            tag: 0,
+        };
+        assert!(inflate_cache::get(&key).is_none());
+
+        let mut out1 = vec![0u8; plain.len()];
+        let mut req1 = test_req(packed.len() as u32, ZLIB);
+        req1.destination = out1.as_mut_ptr().cast();
+        req1.destination_size = plain.len() as u32;
+        req1.source = file.cast();
+        assert!(matches!(
+            execute(&req1, Some(&Destination::Title)),
+            Ok(Served::Decoded)
+        ));
+        assert_eq!(out1, plain);
+        assert!(inflate_cache::get(&key).is_some());
+
+        // Deleting the backing file before the second request proves it serves
+        // cleanly from `inflate_cache` without touching disk again.
+        let _ = std::fs::remove_file(&path);
+        let mut out2 = vec![0u8; plain.len()];
+        let mut req2 = req1;
+        req2.destination = out2.as_mut_ptr().cast();
+        assert!(matches!(
+            execute(&req2, Some(&Destination::Title)),
+            Ok(Served::Stored)
+        ));
+        assert_eq!(out2, plain);
+
+        // Closing the file purges its cached entries.
+        release(file);
+        assert!(inflate_cache::get(&key).is_none());
+        let _ = std::fs::remove_dir(&dir);
     }
 
     fn test_req(source_size: u32, options: u64) -> Request {

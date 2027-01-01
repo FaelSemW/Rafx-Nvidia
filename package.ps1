@@ -1,6 +1,7 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-$env:RAFX_BUILD_ID = "nvidia-8c65543-rt-mesh-experimental"
+$shortSha = (git rev-parse --short=7 HEAD).Trim()
+$env:RAFX_BUILD_ID = "nvidia-$shortSha-rt-mesh-experimental"
 cargo build --release --locked -p rafx
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $stage = Join-Path $PSScriptRoot ("target\bundle-nvidia-" + [guid]::NewGuid().ToString("N"))

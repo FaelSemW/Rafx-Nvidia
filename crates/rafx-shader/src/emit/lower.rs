@@ -9779,7 +9779,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un, ui.machine.offset).into(),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -14123,7 +14123,7 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name, inst.machine.offset).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -17491,5 +17491,34 @@ mod nan_scrub_tests {
         TEST_ON.set(None);
         assert!(!super::nan_scrub::on());
         let _ = rounds(&[0; 4]);
+    }
+}
+
+/// DXIL shape of the console's 2D array dimension: 2D array (`7`), or cube array
+/// (`9`) at the lamp profile `image_sample_lz` site (`by_hash::CUBE_ARRAYS`).
+fn array_kind(name: &str, offset: usize) -> u8 {
+    if name == "image_sample_lz"
+        && super::by_hash::current_lowering().cube_array_sample == Some(offset)
+    {
+        9
+    } else {
+        7
+    }
+}
+
+#[cfg(test)]
+mod cube_array_tests {
+    use super::super::by_hash::{Lowering, enter_lowering};
+    use super::array_kind;
+
+    #[test]
+    fn cube_array_requires_the_exact_profile_sample() {
+        let _rule = enter_lowering(Lowering {
+            cube_array_sample: Some(0x1600),
+            ..Lowering::default()
+        });
+        assert_eq!(array_kind("image_sample_lz", 0x1600), 9);
+        assert_eq!(array_kind("image_sample_lz", 0x1608), 7);
+        assert_eq!(array_kind("image_load", 0x1600), 7);
     }
 }

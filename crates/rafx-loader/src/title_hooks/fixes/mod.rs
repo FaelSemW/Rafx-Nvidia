@@ -5,6 +5,7 @@
 pub mod comp_null;
 pub mod element_pool;
 pub mod frame_pool;
+pub mod highlight_masks;
 pub mod mixer_lock;
 pub mod range_lock;
 pub mod reflect_free;
@@ -21,6 +22,7 @@ const ON: &[&str] = &[
     "reflect-double-free",
     "range-lock",
     "element-pool",
+    "highlight-masks",
 ];
 
 pub(super) fn by_default(hook: &Hook, env: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -41,7 +43,7 @@ mod tests {
             asked(hook, &|n| env.iter().find(|(k, _)| *k == n).map(|(_, v)| String::from(*v))).is_some()
         };
         let fixes = HOOKS.iter().filter(|h| h.class == Class::Fix);
-        assert_eq!(fixes.clone().count(), 6);
+        assert_eq!(fixes.clone().count(), 7);
         for h in HOOKS {
             let (fix, on) = (h.class == Class::Fix, ON.contains(&h.name));
             assert_eq!(ask(h, &[(GROUP, "1"), ("RAFX_TITLE_HOOKS", "0")]), fix || on, "{}", h.name);

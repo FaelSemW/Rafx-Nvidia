@@ -5208,7 +5208,7 @@ impl Pass {
         // SAFETY: an open list; the objects live as long as the process.
         unsafe {
             l.list.SetComputeRootSignature(&self.root);
-            l.list.SetPipelineState(&self.pso);
+            crate::pipeline::host::turns::ours(|| l.list.SetPipelineState(&self.pso));
         }
     }
 }

@@ -85,6 +85,7 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
+static RAW_RENDER: AtomicU64 = AtomicU64::new(0);
 
 /// Why DLSS, FSR and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
@@ -130,12 +131,12 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// The upscaler asked for, as it can answer: `DEFAULT` leaves the title's
+/// own upscaler ([`OWN`]) in charge for console parity (`Fair Defaults`);
+/// an explicit DLSS/FSR/XeSS choice that is not ready also falls back to [`OWN`].
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        DEFAULT => OWN,
         u if ready(u) => u,
         _ => OWN,
     }
@@ -365,10 +366,19 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         lines.min(output / GRID).max(1) * GRID
     };
     let render_width = side(width);
-    if width > 0 {
+    let render_height = side(height);
+    if width > 0 && height > 0 {
         RENDER_RATIO.store((render_width as f32 / width as f32).to_bits(), Relaxed);
+        RAW_RENDER.store((u64::from(render_width as u32) << 32) | u64::from(render_height as u32), Relaxed);
     }
-    (render_width, side(height))
+    (render_width, render_height)
+}
+
+/// Returns `[width, height]` last selected by [`render_size`].
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    let packed = RAW_RENDER.load(Relaxed);
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    (w > 0 && h > 0).then_some([w, h])
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1854,7 +1864,10 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ASKED_SCALE, ASKED_SCALE_SET, DEFAULT_SCALE, NATIVE, asked_scale, perf_quality, sanitize_pre_exposure};
+    use super::{
+        ASKED_SCALE, ASKED_SCALE_SET, ASKED_UPSCALER, DEFAULT, DEFAULT_SCALE, NATIVE, OWN,
+        asked_scale, asked_upscaler, lock, perf_quality, sanitize_pre_exposure,
+    };
     use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
@@ -1892,5 +1905,13 @@ mod tests {
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
         }
+    }
+
+    #[test]
+    fn default_upscaler_stays_title_own() {
+        let _guard = lock();
+        let prev = ASKED_UPSCALER.swap(DEFAULT, Relaxed);
+        assert_eq!(asked_upscaler(), OWN);
+        ASKED_UPSCALER.store(prev, Relaxed);
     }
 }
