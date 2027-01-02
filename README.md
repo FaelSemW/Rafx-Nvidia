@@ -13,6 +13,7 @@
   <a href="https://github.com/FaelSemW/Rafx-Nvidia/releases">Latest Releases</a> ·
   <a href="https://buymeacoffee.com/rafaelsemw">☕ Buy Me a Coffee</a> ·
   <a href="docs/asset-policy.md">Asset Policy</a> ·
+  <a href="#credits">Credits</a> ·
   <a href="LICENSE">GPL-3.0 License</a>
 </p>
 
@@ -187,3 +188,31 @@ CLI direct usage (for automation / advanced users):
 | `crates/rafx-ultrawide` | Aspect-ratio & ultrawide viewport patches |
 | `xtask` | Asset policy enforcement (`xtask/src/policy.rs`) and Git hook helpers |
 | `docs` | Architecture notes, memory audits, troubleshooting, and [Asset Policy](docs/asset-policy.md) |
+
+---
+
+## Credits
+
+A tree of other people's work with a little on top; the history and upstream attributions are kept. See [ORIGEM.md](ORIGEM.md) and [CREDITS.md](CREDITS.md) for the full contributor list.
+
+- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by **readmet3xt-lab** (`02fc18a`): Upstream base of this fork, and through it:
+- **VIctory** by **Marvisak** and its contributors: the loader, the runtime services, the Direct3D 12 backend, and the shader recompiler.
+- **fxceless/victory-fork**, **avatarmanz/VIctory-7900XTX**, **codec-d/cool_fox**, **DexNom/VIctory**, **Belobug/VIctory-Belobug-AMD**, and **myokex/victory-amd** (as named in [docs/README-nvidia.md](docs/README-nvidia.md)).
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (`8c65543`): Upstream translation runtime lineage (see [ORIGEM.md](ORIGEM.md)).
+- **[tyr0nsur/Darner](https://github.com/tyr0nsur/Darner)** (**TrustNo1**): Font outline prompts (`crates/rafx-game/src/prompts/font.rs`), HDR (`hdr.rs`, with **bandaid**), `mouselook.rs`, `menumouse.rs`, `callhook.rs`, `postfx.rs`, `watch.rs`, `live_outs.rs` (`Darner 33ceb0a`), and `med3` clamp lowering.
+- **[sanzaru-js/Bedrock](https://github.com/sanzaru-js/Bedrock)** & **[lewisdoesstuff/qfv](https://github.com/lewisdoesstuff/qfv)**: Visual parity passes, Series S highlight masks, DXIL lowering, DirectStorage caching/scheduling, RT/pool synchronization, and stability fixes.
+- **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** (`#273`) & **VIscosity**: DualSense adaptive triggers, actuator haptics (`crates/rafx-hle/src/modules/gameinput/haptics.rs`), and HID support.
+- **larp-more-better** (`v0.8.1`): 16-bit depth-stencil bias scaling (`crates/rafx-gpu/src/pipeline/host/d16_bias.rs`) and discard-zero barrier handling (`barriers/discards.rs`).
+- **LarpCity** (`larpcity/larp` / `gamingwithhomie/larp`, historically referenced in some imported source comments as `RafxCity` / `gamingwithhomie69/rafxcity`), **PengVIn** (`0.3.2` by **joshdude**), **[outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)** (`v0.1.9`, MIT), **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (`xefg`), **sov87** (`larp-weather-fix`), **Nerr** (`larp-nerr`), **aqu1nex**, **PandaChanMan**, **PoolBoyVI**, **Aspect12**, **DKSus17/Suspect**, **ka1qux/clancy-larp**, **Tequila**, **LinkoArts**, **longroad**, **DILIH**, **Leslie-d-a/VIctory-NVIDIA-HWRT**, **dakisback2/VIctory-Nvidia-Linux**, and **VODKA**.
+- Everyone who sent pull requests to this lineage: named individually in [CREDITS.md](CREDITS.md).
+- Testing save sharing (`EXPORT SAVE` / `IMPORT SAVE`) with their own saves: [DueTonight](https://github.com/DueTonight) and [mikan123pro](https://github.com/mikan123pro).
+- Third-party work inside the source, each credited in the file that uses it:
+  - **FFmpeg** (LGPL-2.1-or-later, used under GPL-3.0-or-later): the XMA2 frame decoder follows `wmaprodec.c`, and its tables are converted from `wmaprodata.h` (`crates/rafx-formats/src/xma.rs`, `crates/rafx-formats/src/xma/tables.rs`).
+  - **Mesa** (MIT; opcode names Copyright (c) 2018 Valve Corporation) and **AMD addrlib** (MIT): GFX10 opcode names and texture address layouts (`crates/rafx-shader/src/gfx10/opcodes.rs`, `crates/rafx-formats/src/texture.rs`).
+  - **XCL** ([github.com/ivall/xcl](https://github.com/ivall/xcl)): historically referenced upstream for console-only CPU instruction behavior (`crates/rafx-loader/src/console_insn.rs`; see [docs/README-nvidia.md](docs/README-nvidia.md)).
+- NVIDIA Streamline / DLSS / Reflex, AMD FidelityFX SDK, and Intel XeSS DLLs are third-party vendor binaries loaded at run time outside the repository.
+- Significant portions of the upstream and fork codebase were written with [Claude Code](https://claude.com/claude-code).
+
+## License
+
+GPL-3.0-or-later, as **Darner** and **foxhound**. See [LICENSE](LICENSE); third-party source notices stay with their files and assets remain governed by [docs/asset-policy.md](docs/asset-policy.md).

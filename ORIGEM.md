@@ -1,2 +1,3 @@
-Runtime baseado em skuza-oss/vodka, commit 8c65543 (GPL-3.0).
-Launcher e identidade visual do RAFx.
+Baseado na linhagem open-source [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) (`02fc18a`), [tyr0nsur/Darner](https://github.com/tyr0nsur/Darner) e **Marvisak/VIctory**, incorporando trabalho upstream e de forks compatíveis com [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (`8c65543`), [sanzaru-js/Bedrock](https://github.com/sanzaru-js/Bedrock), [lewisdoesstuff/qfv](https://github.com/lewisdoesstuff/qfv), [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), **larp-more-better**, **LarpCity** (`larpcity/larp`), **PengVIn** (`joshdude`), [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) e [MrEikka/jaxe](https://github.com/MrEikka/jaxe) (`GPL-3.0-or-later`).
+Veja [README.md#credits](README.md#credits) e [CREDITS.md](CREDITS.md) para a atribuição completa de autores e projetos.
+Launcher e identidade visual próprios do RAFx NVIDIA.

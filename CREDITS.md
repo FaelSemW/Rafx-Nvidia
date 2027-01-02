@@ -2,19 +2,27 @@
 
 This repository was restarted with a single first commit on 2026-12-01. The code is the work of
 everyone below, who wrote the commits of the history before that, and of the projects named in
-the README's Credits section. Thank you.
+[ORIGEM.md](ORIGEM.md) and [the README's Credits section](README.md#credits). Thank you.
 
 The graphics-heap twin, the 256-byte constant buffers and the conditional flag stores come from a contributor's performance fork (the "scarlett" branch, 2026-12-02).
 
-The name Rafx was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/user/Virtual_Spare_3037/).
+The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/user/Virtual_Spare_3037/).
 
 ## Upstream & Fork Ports (GPL-3.0-or-later)
 
-Additional parity, visual fidelity, CPU scheduling, and stability improvements in this fork incorporate work ported from:
+Additional parity, visual fidelity, CPU scheduling, ray tracing, controller haptics, input, and stability improvements in this fork incorporate work ported or adapted from:
 
-- **[sanzaru-js/Bedrock](https://github.com/sanzaru-js/Bedrock)**: Series S & visual parity passes (including shoreline HDR heap alias handling, `CS_TemporalResolve2_Water` full-resolution indirect dispatch via `Nerr/larp-nerr` / `PoolBoyVI`, `CUBE_ARRAYS` lamp-profile image-array lowering via `PandaChanMan`, `hairtables` CS_ResolveHairTables snapshot copy, `draw::dark` / `draw::longpass` pre-warming, `frame::darkcap` loading-screen cap, and `cardlost` post-crash hardware DRED activation).
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** (`02fc18a`) & **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**: Core Series X|S compatibility layer lineage (loader, runtime services, Direct3D 12 backend, shader recompiler), alongside **fxceless/victory-fork**, **avatarmanz/VIctory-7900XTX**, **codec-d/cool_fox**, **DexNom/VIctory**, **Belobug/VIctory-Belobug-AMD**, and **myokex/victory-amd**.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (`8c65543`): Upstream base runtime and VODKA lineage (see [ORIGEM.md](ORIGEM.md)).
+- **[tyr0nsur/Darner](https://github.com/tyr0nsur/Darner)** (**TrustNo1**): Font outlines/prompts (`crates/rafx-game/src/prompts/font.rs`), HDR (`hdr.rs`, with **bandaid**), `shader_cache.rs` DoF tracking, `watch.rs`, `menumouse.rs`, `mouselook.rs`, `callhook.rs`, `postfx.rs`, `live_outs.rs` (`Darner 33ceb0a`), and `med3` clamp lowering (`lower.rs`).
+- **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** (`#273`): DualSense actuator haptics and adaptive trigger effects (`crates/rafx-hle/src/modules/gameinput/haptics.rs`, `ps5_trigger.rs`).
+- **larp-more-better** (`v0.8.1`): 16-bit depth-stencil bias scaling (`crates/rafx-gpu/src/pipeline/host/d16_bias.rs`) and whole/partial render-target discard barriers (`barriers/discards.rs`).
+- **[sanzaru-js/Bedrock](https://github.com/sanzaru-js/Bedrock)**: Series S & visual parity passes (including shoreline HDR heap alias handling, `CS_TemporalResolve2_Water` full-resolution indirect dispatch via `Nerr/larp-nerr` / `aqu1nex` / `PoolBoyVI`, `CUBE_ARRAYS` lamp-profile image-array lowering via `PandaChanMan`, `hairtables` CS_ResolveHairTables snapshot copy, `draw::dark` / `draw::longpass` pre-warming, `frame::darkcap` loading-screen cap, `cardlost` post-crash hardware DRED activation, `turns`, `patience`, `cull_area`, `photo_flash`, `guards`, `sites`, `parachute_guard`, `script_guard`, and `script_report`).
 - **[lewisdoesstuff/qfv](https://github.com/lewisdoesstuff/qfv)**: Series S `highlight_masks` output-resolution masks (`Aspect12`), `phase_order` render-phase priority ordering (`ka1qux/clancy-larp`), `dstorage::inflate_cache` (`DKSus17/Suspect`) and `ring_fifo` polled-status DirectStorage scheduling (`VODKA` / `LarpCity`), `poolheap` HDR alias exclusion under discard-zeros, Win10 `0xC00` root-signature DXBC resealing, and `G6` default parity (`OWN` upscaler / Ray Reconstruction view alignment).
-- Community contributors & forks referenced across these ports: **Aspect12**, **DKSus17**, **ka1qux**, **Nerr**, **PandaChanMan**, **PengVIn**, **PoolBoyVI**, **Sov87**, **Tequila**, **VODKA**, and **DILIH** (`GPL-3.0-or-later`).
+- **LarpCity** (`larpcity/larp` / `gamingwithhomie/larp`; historically referenced in some imported source comments as `RafxCity` / `gamingwithhomie69/rafxcity`): Local `mods` loader (`mods.rs`), pipeline manifest (`pipeline/manifest.rs`), USB DualSense haptics (`#1525/#1380/#1672`), shader/SSR precision fixes (`#3251`, `#2811`), and weather fix rebase (`PR #3715`).
+- **[outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)** (`v0.1.9`, by **outcome** / **PicaroDL**): Ultrawide and custom-resolution patches (`crates/rafx-ultrawide`, MIT).
+- **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)**: Intel XeSS Frame Generation swapchain integration (`crates/rafx-gpu/src/xefg.rs`).
+- **Community contributors & forks referenced across these ports**: **PengVIn** (`0.3.2` by **joshdude**), **sov87** (`larp-weather-fix`), **VIscosity**, **Aspect12**, **DKSus17**, **ka1qux**, **Nerr**, **PandaChanMan**, **PoolBoyVI**, **Tequila**, **LinkoArts**, **longroad** (`630bdb4`), **DILIH**, **Leslie-d-a/VIctory-NVIDIA-HWRT**, **dakisback2/VIctory-Nvidia-Linux**, **DueTonight**, **mikan123pro**, **VODKA**, and **LarpCity** (`GPL-3.0-or-later`).
 
 - 0x4e454f
 - 0xkn0wh3r3
@@ -110,11 +118,11 @@ Additional parity, visual fidelity, CPU scheduling, and stability improvements i
 - Czer0xx
 - Damokles2
 - danielibabet
-- Rafx contributor
-- Rafx performance research
-- rafx-4060
-- rafx-contributor
-- Rafxwillbeours222
+- Darner contributor
+- Darner performance research
+- darner-4060
+- darner-contributor
+- Darnerwillbeours222
 - Dathinel
 - David Palacios
 - Davide

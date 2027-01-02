@@ -179,7 +179,7 @@ commit and its author.
 - **Belobug/VIctory-Belobug-AMD**: the light estimate, renderer
   ports (constants heap in place, heap records), texture upload order, the frame rate switch; ported commits name
   their source.
-- **FQY55kai/ZJOU-RAFX**, **myokex/victory-amd**
+- **FQY55kai/ZJOU-DARNER**, **myokex/victory-amd**
   (with Spexivus, joroyt and tightfall), Joshua Odom, **Geckomacabre** and **cxy0072019-sketch**.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another
   layer. One part was ported from it (the decoder and emulation of console-only CPU instructions,
@@ -190,5 +190,5 @@ commit and its author.
 
 ## License
 
-GPL-3.0-or-later, as Rafx. See [LICENSE](LICENSE); the one file that is not covered is named in
+GPL-3.0-or-later, as Darner. See [LICENSE](LICENSE); the one file that is not covered is named in
 [docs/asset-policy.md](docs/asset-policy.md).
